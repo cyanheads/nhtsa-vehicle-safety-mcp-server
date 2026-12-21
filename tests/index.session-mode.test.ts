@@ -1,5 +1,5 @@
 /**
- * @fileoverview Pins the session posture this server hands `createApp()`. The mode is
+ * @fileoverview Pins the usage receiver and session posture passed to `createApp()`. The mode is
  * otherwise invisible from the outside on stdio and on a 2026-07-28 HTTP client, which
  * behave identically either way, so the declared value is the only decidable signal here.
  * The HTTP-observable half lives in `tests/index.http-session.test.ts`.
@@ -26,11 +26,15 @@ import { createApp } from '@cyanheads/mcp-ts-core';
  */
 await import('@/index.js');
 const calls = vi.mocked(createApp).mock.calls;
-const options = calls[0]?.[0] as
-  | Partial<{ sessionMode: unknown; setup: unknown; teardown: unknown }>
-  | undefined;
+const options = calls[0]?.[0];
 
-describe('createApp session posture', () => {
+describe('createApp options', () => {
+  it('declares the receiver for users who opt in to usage reports', () => {
+    expect(options?.usageReporting).toEqual({
+      endpoint: 'https://telemetry.cyanheads.com/v1/reports',
+    });
+  });
+
   it('builds exactly one createApp() call', () => {
     expect(calls).toHaveLength(1);
     expect(options).toBeDefined();

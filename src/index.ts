@@ -29,6 +29,7 @@ export const app = await createApp({
    * deployment, which have run stateless all along.
    */
   sessionMode: 'stateless',
+  usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
   tools: [
     getVehicleSafety,
     searchRecalls,
