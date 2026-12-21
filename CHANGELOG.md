@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.12.1](changelog/0.12.x/0.12.1.md) — 2026-12-21
+
+Complaint searches can filter by filing date. Recall and investigation searches keep the last good data available during refresh.
+
 ## [0.12.0](changelog/0.12.x/0.12.0.md) — 2026-11-15 · ⚠️ Breaking
 
 Breaking: broad nhtsa_search_recalls rows omit summary, consequence, remedy, and notes unless includeSummary is true. nhtsa_get_vehicle_safety adds investigations, recalls gain notes, dataset_models lists recall names, makes takes a make filter, and content[] escapes upstream text.
