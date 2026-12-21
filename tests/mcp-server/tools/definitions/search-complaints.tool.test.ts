@@ -555,6 +555,144 @@ describe('searchComplaints — component names containing ", " (#46)', () => {
 
 const CAMRY = { make: 'Toyota', model: 'Camry', modelYear: 2020 } as const;
 
+describe('searchComplaints — filing dates (#69)', () => {
+  const rows = [
+    complaint({
+      odiNumber: 1,
+      dateComplaintFiled: '2021-02-01',
+      components: 'ENGINE,SERVICE BRAKES, HYDRAULIC',
+    }),
+    complaint({ odiNumber: 2, dateComplaintFiled: '2021-02-02' }),
+    complaint({ odiNumber: 3, dateComplaintFiled: '2021-02-03', fire: true }),
+    complaint({ odiNumber: 4, dateComplaintFiled: undefined }),
+    complaint({ odiNumber: 5, dateComplaintFiled: '2021-02-29' }),
+    complaint({ odiNumber: 6, dateComplaintFiled: undefined, components: 'AIR BAGS' }),
+  ];
+  const query = { ...CAMRY, component: 'engine' };
+
+  it('keeps undated reports without a filing window', async () => {
+    mockService.getComplaintsByVehicle.mockResolvedValue(rows);
+    const result = await runToolContract(searchComplaints, query);
+    expect(result.structuredContent).toMatchObject({
+      totalCount: 5,
+      effectiveQuery: 'Toyota Camry 2020 component=engine',
+    });
+    expect(result.structuredContent).not.toHaveProperty('notice');
+    expect(readerText(result.content)).toContain('ENGINE: 5 complaints');
+  });
+
+  it('ignores blank bounds', async () => {
+    mockService.getComplaintsByVehicle.mockResolvedValue(rows);
+    const result = await runToolContract(searchComplaints, {
+      ...query,
+      dateRange: { after: ' ', before: '' },
+    });
+    expect(result.structuredContent).toMatchObject({
+      totalCount: 5,
+      effectiveQuery: 'Toyota Camry 2020 component=engine',
+    });
+    expect(result.structuredContent).not.toHaveProperty('notice');
+    expect(readerText(result.content)).not.toContain('dateRange');
+  });
+
+  it.each([0, 1, 2])(
+    'filters filings before aggregation and paging at offset %i',
+    async (offset) => {
+      mockService.getComplaintsByVehicle.mockResolvedValue(rows);
+      const result = await runToolContract(searchComplaints, {
+        ...query,
+        dateRange: { after: ' 2021-02-01 ', before: '2021-02-02' },
+        offset,
+        limit: 1,
+      });
+      const effectiveQuery =
+        'Toyota Camry 2020 component=engine dateRange(after=2021-02-01, before=2021-02-02)';
+      const unknown = 'Excluded 2 complaints with unknown filing dates.';
+      expect(result.structuredContent).toMatchObject({
+        effectiveQuery,
+        totalCount: 2,
+        returned: offset === 2 ? 0 : 1,
+        complaints: offset === 2 ? [] : [{ odiNumber: 2 - offset }],
+        componentBreakdown: [
+          { component: 'ENGINE', count: 2, fireCount: 0 },
+          { component: 'SERVICE BRAKES, HYDRAULIC', count: 1 },
+        ],
+        notice: expect.stringContaining(unknown),
+      });
+      const text = readerText(result.content);
+      expect(text).toContain(effectiveQuery);
+      expect(text).toContain(unknown);
+      expect(text).toContain('ENGINE: 2 complaints (0 crashes, 0 fires');
+      expect(text).toContain('SERVICE BRAKES, HYDRAULIC: 1 complaint');
+      if (offset === 2) {
+        expect(result.structuredContent).toMatchObject({
+          notice: expect.stringContaining('try a smaller offset'),
+        });
+        expect(text).toContain('try a smaller offset');
+      } else expect(text).toContain(`#${2 - offset} —`);
+    },
+  );
+
+  it.each([
+    [[], NO_COMPLAINTS_NOTICE],
+    [[rows[5]], 'none match the component filter'],
+    [[rows[1]], 'filing date range'],
+    [[rows[3]], 'Excluded 1 complaint with an unknown filing date. Omit dateRange'],
+  ] as const)('explains a filtered zero for %j', async (records, message) => {
+    mockService.getComplaintsByVehicle.mockResolvedValue(records);
+    const result = await runToolContract(searchComplaints, {
+      ...query,
+      dateRange: { before: '2021-02-01' },
+    });
+    const effectiveQuery = 'Toyota Camry 2020 component=engine dateRange(before=2021-02-01)';
+    expect(result.structuredContent).toMatchObject({
+      totalCount: 0,
+      effectiveQuery,
+      notice: expect.stringContaining(message),
+    });
+    const text = readerText(result.content);
+    expect(text).toContain(message);
+    expect(text).toContain(effectiveQuery);
+    if (!message.includes('unknown')) expect(text).not.toContain('unknown');
+    else expect(text).not.toContain('Broaden');
+  });
+
+  it('fills a capped page from a lower bound alone', async () => {
+    mockService.getComplaintsByVehicle.mockResolvedValue(filedDaily(60));
+    const result = await runToolContract(searchComplaints, {
+      ...CAMRY,
+      dateRange: { after: '2020-01-10', before: ' ' },
+      limit: 51,
+    });
+    const effectiveQuery = 'Toyota Camry 2020 dateRange(after=2020-01-10)';
+    expect(result.structuredContent).toMatchObject({
+      totalCount: 51,
+      returned: 50,
+      effectiveQuery,
+      notice: 'limit 51 exceeds the maximum of 50; returned 50 — continue at offset=50.',
+    });
+    expect(readerText(result.content)).toContain(effectiveQuery);
+    expect(readerText(result.content)).toContain('returned 50 of 51');
+  });
+
+  it.each([
+    [{ after: '2021-02-29' }, 'invalid_date', 'YYYY-MM-DD'],
+    [{ after: '2021-02-02', before: '2021-02-01' }, 'inverted_date_range', 'omit a bound'],
+  ] as const)('rejects %j before fetching', async (dateRange, reason, hint) => {
+    const result = await runToolContract(searchComplaints, { ...CAMRY, dateRange });
+    expect(mockService.getComplaintsByVehicle).not.toHaveBeenCalled();
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason, recovery: { hint: expect.stringContaining(hint) } },
+      },
+    });
+    const text = readerText(result.content);
+    expect(text).toContain(reason);
+    expect(text).toContain(hint);
+  });
+});
+
 /** `count` complaints filed a day apart, so the date-descending page runs odiNumber count-1 → 0. */
 function filedDaily(count: number) {
   return Array.from({ length: count }, (_, i) =>

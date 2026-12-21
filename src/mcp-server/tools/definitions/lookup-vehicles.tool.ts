@@ -60,6 +60,7 @@ function mergeDatasetModels(lists: Record<DatasetModelList, string[]>): DatasetM
 export const lookupVehicles = tool('nhtsa_lookup_vehicles', {
   description: `Look up makes, models, vehicle types, and manufacturer details in NHTSA's VPIC catalog, or list the model names NHTSA's datasets file a make and model year under. To check a make's spelling, pass part of the name as make to operation="makes". VPIC names often differ from the names recalls, complaints, and NCAP ratings use (Silverado vs SILVERADO 1500), and one vehicle's recalls can be filed under several names. When a recall, complaint, or rating search comes back empty or partial, call operation="dataset_models" with make and modelYear, then search under each name it lists: recalls under the names tagged "recalls", complaints under "products", ratings under "ncap".`,
   annotations: { readOnlyHint: true },
+  inputAliases: { year: 'modelYear' },
   input: z.object({
     operation: z
       .enum(['makes', 'models', 'vehicle_types', 'manufacturer', 'dataset_models'])
@@ -192,7 +193,7 @@ export const lookupVehicles = tool('nhtsa_lookup_vehicles', {
       .string()
       .optional()
       .describe(
-        'Guidance when the result set is empty, the page is out of bounds, limit was lowered to the page maximum, or a "dataset_models" list did not load.',
+        'Guidance when the result set is empty, the page is out of bounds, limit was lowered to the page maximum, or a "dataset_models" list did not load. Includes the last successful load time when the recall list is stale.',
       ),
     truncated: z
       .boolean()
@@ -500,6 +501,7 @@ export const lookupVehicles = tool('nhtsa_lookup_vehicles', {
           slice.length,
           `No model names found for make "${make}" in model year ${modelYear}. ${VERIFY_MAKE}`,
         );
+        if (recalls.kind === 'ready' && recalls.staleNotice) notices.push(recalls.staleNotice);
         if (recalls.kind === 'pending') {
           notices.push(
             `The "recalls" list is missing: NHTSA's recall files are still loading, so no name here carries that tag. Call again in a minute to include it.`,

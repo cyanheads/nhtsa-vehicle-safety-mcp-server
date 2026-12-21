@@ -129,7 +129,7 @@ const ODYSSEY_ROWS = [
     investigationType: 'PE',
     investigationTypeName: 'Preliminary Evaluation',
     status: 'O',
-    statusName: 'Open',
+    statusName: 'No close date reported (status unknown)',
     subject: 'Engine failure',
     openDate: '2025-05-01',
     matchedModels: ['ODYSSEY'],
@@ -139,7 +139,7 @@ const ODYSSEY_ROWS = [
     investigationType: 'EA',
     investigationTypeName: 'Engineering Analysis',
     status: 'O',
-    statusName: 'Open',
+    statusName: 'No close date reported (status unknown)',
     subject: 'No restart after auto start/stop',
     openDate: '2025-04-01',
     matchedModels: ['ODYSSEY'],
@@ -626,7 +626,7 @@ describe('getVehicleSafety — defect investigations covering the vehicle (#64)'
     expect(section).toContain('Matched models: ODYSSEY');
     expect(section).toContain('Opened: 2025-10-01 | Closed: 2025-11-01');
     expect(section).toContain('Recall Campaigns: 23V412, 24V001');
-    expect(section).toContain('PE25008 [O: Open]');
+    expect(section).toContain('PE25008 [O: No close date reported (status unknown)]');
     expect(section).toContain('Opened: 2025-05-01');
     expect(section.join('\n')).not.toContain('summary');
   });
@@ -1239,6 +1239,35 @@ describe('getVehicleSafety — investigations through the flat-file loader (#64)
     ).investigations.map((i) => i.nhtsaId);
     expect(rows.map((row) => row.nhtsaId)).toStrictEqual(['RQ15003', 'PE14001', 'DP99001']);
     expect(rows.map((row) => row.nhtsaId)).toStrictEqual(searchIds);
+    const noCloseDate = await runToolContract(searchInvestigations, { ...vehicle, status: 'O' });
+    expect(noCloseDate.structuredContent).toMatchObject({
+      totalCount: 2,
+      investigations: [
+        { nhtsaId: 'RQ15003', status: 'O' },
+        { nhtsaId: 'DP99001', status: 'O' },
+      ],
+    });
+    for (const result of [composite, search]) {
+      expect(result.structuredContent).toMatchObject({
+        investigations: [
+          {
+            nhtsaId: 'RQ15003',
+            status: 'O',
+            statusName: 'No close date reported (status unknown)',
+          },
+          { nhtsaId: 'PE14001', status: 'C', statusName: 'Closed' },
+          {
+            nhtsaId: 'DP99001',
+            status: 'O',
+            statusName: 'No close date reported (status unknown)',
+          },
+        ],
+      });
+      const text = readerText(result.content);
+      expect(text).toContain('RQ15003 [O: No close date reported (status unknown)]');
+      expect(text).toContain('PE14001 [C: Closed]');
+      expect(text).toContain('DP99001 [O: No close date reported (status unknown)]');
+    }
     expect(rows.map((row) => row.matchedModels)).toStrictEqual([
       ['CHEROKEE', 'GRAND CHEROKEE'],
       ['GRAND CHEROKEE'],

@@ -491,6 +491,7 @@ describe('recall model names (#61)', () => {
       expect(await waited).toEqual({ kind: 'pending' });
 
       post.resolve(zipResponse('FLAT_RCL_POST_2010.txt', `${rcl({ campaign: '25V000001' })}\r\n`));
+      await vi.advanceTimersByTimeAsync(0);
       expect(await svc.getRecallModelNames('Toyota', 2020)).toEqual({
         kind: 'ready',
         value: ['CAMRY'],
@@ -557,7 +558,11 @@ describe('recall file loading (#37)', () => {
     expect(mockFetch).toHaveBeenCalledTimes(2);
   });
 
-  it('fails the callers of a failed load, caches nothing, and loads again on the next call', async () => {
+  it('shares a failure and loads again after cooldown', async ({ onTestFinished }) => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
     mockFetch.mockImplementation(async (input: string) => {
       if (new URL(input).hostname !== HOST) throw new Error('unmocked fetch');
       return new Response('not a zip', { status: 200 });
@@ -574,11 +579,12 @@ describe('recall file loading (#37)', () => {
     }
     expect(mockFetch).toHaveBeenCalledTimes(1);
 
+    vi.setSystemTime(Date.now() + 60_000);
     serveRecallFiles([rcl({ campaign: '25V000001' })]);
     expect((await svc.searchRecallFiles({ ...everything })).totalCount).toBe(1);
   });
 
-  it('times out a load after 120 s, naming the recall data, and retries on the next call', async () => {
+  it('times out a load after 120 s, naming the recall data, and retries after cooldown', async () => {
     vi.useFakeTimers();
     try {
       mockFetch.mockImplementation(
@@ -606,6 +612,12 @@ describe('recall file loading (#37)', () => {
         message: 'Loading NHTSA recall data did not finish within 120 s.',
       });
 
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(await svc.getRecallModelNames('Toyota', 2020)).toMatchObject({
+        kind: 'failed',
+        error: { code: JsonRpcErrorCode.Timeout },
+      });
+      await vi.advanceTimersByTimeAsync(1);
       serveRecallFiles([rcl({ campaign: '25V000001' })]);
       expect((await svc.searchRecallFiles({ ...everything })).totalCount).toBe(1);
     } finally {

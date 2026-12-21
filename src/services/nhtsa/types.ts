@@ -401,7 +401,7 @@ export interface Investigation {
   nhtsaId?: string;
   openDate?: string;
   recallCampaigns?: string[]; // distinct CAMPNO values, unpadded as NHTSA lists them — nhtsa_search_recalls campaignNumber
-  status?: string; // 'O' = Open (no close date), 'C' = Closed
+  status?: string; // 'O' = no close date reported, 'C' = closed
   subject?: string;
   summary?: string;
   /**

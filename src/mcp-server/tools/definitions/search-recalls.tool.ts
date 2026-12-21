@@ -69,6 +69,7 @@ export const searchRecalls = tool('nhtsa_search_recalls', {
   description:
     "Search recall campaigns by campaign number, by vehicle, or across every campaign by make, model, model year, and received date. campaignNumber returns that campaign with every vehicle it covers; make, model, and modelYear together return that vehicle's recalls; any other combination of make, model, modelYear, and dateRange is a broad search of NHTSA's recall files, newest first, paged with limit and offset. Broad-search rows leave out each campaign's summary, consequence, remedy, and notes unless includeSummary is true; the lookups always return them. A broad search matches a campaign when one of its vehicle records carries every vehicle filter given, and the received date it reports can fall one day before the date the other modes report for the same campaign.",
   annotations: { readOnlyHint: true },
+  inputAliases: { year: 'modelYear' },
   input: z.object({
     campaignNumber: z
       .string()
@@ -217,7 +218,7 @@ export const searchRecalls = tool('nhtsa_search_recalls', {
       .string()
       .optional()
       .describe(
-        'Guidance when no recalls match: for a broad search, which filters to relax; for a vehicle lookup or a broad search by make or model, that nhtsa_lookup_vehicles operation="dataset_models" lists the model names a make and model year go by and tags the ones recall records use "recalls". Also explains a date range that excluded every recall, a broad-search page past the last match, a limit lowered to the page maximum, and how to get back the campaign text a broad-search page leaves out.',
+        'Guidance when no recalls match: for a broad search, which filters to relax; for a vehicle lookup or a broad search by make or model, that nhtsa_lookup_vehicles operation="dataset_models" lists the model names a make and model year go by and tags the ones recall records use "recalls". Also explains a date range that excluded every recall, a broad-search page past the last match, a limit lowered to the page maximum, and how to get back the campaign text a broad-search page leaves out. Includes the last successful load time when broad-search recall data is stale.',
       ),
   },
   enrichmentTrailer: { notice: { render: renderNotice } },
@@ -403,9 +404,11 @@ export const searchRecalls = tool('nhtsa_search_recalls', {
     }
     const limit = pageLimit.applied;
     const offset = input.offset ?? 0;
+    const notices: string[] = [];
     const { recalls, totalCount } = await svc.searchRecallFiles(
       { make, model, modelYear, dateRange, limit, offset },
       ctx.signal,
+      (notice) => notices.push(notice),
     );
 
     ctx.log.info('Broad recall search', {
@@ -430,7 +433,6 @@ export const searchRecalls = tool('nhtsa_search_recalls', {
         .filter(Boolean)
         .join(' '),
     });
-    const notices: string[] = [];
     const clamped = limitClampNotice(pageLimit, { offset, returned: recalls.length, totalCount });
     if (clamped) notices.push(clamped);
     if (totalCount === 0) {

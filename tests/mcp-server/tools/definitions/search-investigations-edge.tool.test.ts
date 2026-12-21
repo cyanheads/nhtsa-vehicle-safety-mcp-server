@@ -135,7 +135,7 @@ describe('searchInvestigations — combined ANDed filters', () => {
     mockService.getInvestigations.mockResolvedValue(baseInvestigations);
 
     const ctx = createMockContext({ errors: searchInvestigations.errors });
-    // Toyota + Open + ENGINE — Toyota only has BRAKES
+    // Toyota + status O + ENGINE — Toyota only has BRAKES
     const input = searchInvestigations.input.parse({
       make: 'Toyota',
       status: 'O',
@@ -300,7 +300,7 @@ describe('searchInvestigations — format edge cases', () => {
           investigationType: 'PE',
           investigationTypeName: 'Preliminary Evaluation',
           status: 'O',
-          statusName: 'Open',
+          statusName: 'No close date reported (status unknown)',
           makes: ['TOYOTA'],
           models: ['CAMRY'],
           years: [2020],
@@ -329,7 +329,7 @@ describe('searchInvestigations — format edge cases', () => {
           investigationType: 'PE',
           investigationTypeName: 'Preliminary Evaluation',
           status: 'O',
-          statusName: 'Open',
+          statusName: 'No close date reported (status unknown)',
           subject: 'Brakes',
           summary: 'Issues.',
           openDate: '2023-01-15',

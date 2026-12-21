@@ -382,8 +382,12 @@ export class NhtsaService {
    * Search every campaign in the recall flat files, cached for 24 hours. Concurrent cold calls
    * share one load of both files; aborting `signal` rejects only this caller.
    */
-  async searchRecallFiles(query: RecallSearch, signal?: AbortSignal): Promise<RecallSearchPage> {
-    return (await this.recallFiles.get(signal)).search(query);
+  async searchRecallFiles(
+    query: RecallSearch,
+    signal?: AbortSignal,
+    onStale?: (notice: string) => void,
+  ): Promise<RecallSearchPage> {
+    return (await this.recallFiles.get(signal, onStale)).search(query);
   }
 
   /**
@@ -399,7 +403,7 @@ export class NhtsaService {
   ): Promise<BoundedLoad<string[]>> {
     const index = await this.recallFiles.getWithin(REQUEST_TIMEOUT_MS, signal);
     return index.kind === 'ready'
-      ? { kind: 'ready', value: index.value.modelNames(make, modelYear) }
+      ? { ...index, value: index.value.modelNames(make, modelYear) }
       : index;
   }
 
@@ -532,8 +536,11 @@ export class NhtsaService {
    * Get all investigations from cache, refreshing if stale (24 h TTL). Concurrent cold calls
    * share one load of FLAT_INV.zip; aborting `signal` rejects only this caller.
    */
-  getInvestigations(signal?: AbortSignal): Promise<Investigation[]> {
-    return this.investigations.get(signal);
+  getInvestigations(
+    signal?: AbortSignal,
+    onStale?: (notice: string) => void,
+  ): Promise<Investigation[]> {
+    return this.investigations.get(signal, onStale);
   }
 
   /**

@@ -503,7 +503,7 @@ describe('searchInvestigations', () => {
           investigationType: 'PE',
           investigationTypeName: 'Preliminary Evaluation',
           status: 'O',
-          statusName: 'Open',
+          statusName: 'No close date reported (status unknown)',
           makes: ['TOYOTA'],
           models: ['CAMRY'],
           years: [2020],
@@ -517,7 +517,7 @@ describe('searchInvestigations', () => {
     };
     const blocks = searchInvestigations.format!(output);
     const text = firstText(blocks);
-    expect(text).toContain('Open');
+    expect(text).toContain('No close date reported (status unknown)');
     expect(text).toContain('Preliminary Evaluation');
     expect(text).toContain('Brake failure');
     expect(text).toContain('TOYOTA');

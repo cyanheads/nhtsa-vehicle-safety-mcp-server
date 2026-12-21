@@ -1222,6 +1222,7 @@ describe('getInvestigations caching (flat-file source)', () => {
         await rejection;
         await vi.advanceTimersByTimeAsync(120_000);
         if (phase === 'body') expect(abortedBody).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(60_000);
         mockFetch.mockResolvedValueOnce(makeFlatInvZipResponse([ONE_INV_ROW]));
         expect(await svc.getInvestigations()).toHaveLength(1);
         expect(mockFetch).toHaveBeenCalledTimes(2);
@@ -1327,7 +1328,11 @@ describe('getInvestigations caching (flat-file source)', () => {
     expect(mockFetch).not.toHaveBeenCalled();
   });
 
-  it('shares failure, removes listeners, and retries (#44)', async () => {
+  it('shares failure, removes listeners, and retries (#44)', async ({ onTestFinished }) => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
     const response = Promise.withResolvers<Response>();
     mockFetch.mockImplementation((url) => {
       expect(new URL(url).hostname).toBe('static.nhtsa.gov');
@@ -1355,6 +1360,7 @@ describe('getInvestigations caching (flat-file source)', () => {
     ]);
     expect(mockFetch).toHaveBeenCalledTimes(1);
     expect(removal).toHaveBeenCalledWith('abort', expect.any(Function));
+    vi.setSystemTime(Date.now() + 60_000);
     mockFetch.mockResolvedValueOnce(makeFlatInvZipResponse([ONE_INV_ROW]));
     expect(await svc.getInvestigations()).toHaveLength(1);
     expect(mockFetch).toHaveBeenCalledTimes(2);
@@ -1381,15 +1387,16 @@ describe('getInvestigations caching (flat-file source)', () => {
     try {
       mockFetch.mockRejectedValueOnce(new Error('synthetic failure'));
       await expect(svc.getInvestigations()).rejects.toThrow('synthetic failure');
+      clock.mockReturnValue(base + 60_000);
       mockFetch.mockImplementation(async () => {
-        clock.mockReturnValue(base + 60_000);
+        clock.mockReturnValue(base + 65_000);
         return makeFlatInvZipResponse(rows);
       });
       const first = await svc.getInvestigations();
       clock.mockReturnValue(base + 24 * 60 * 60 * 1000);
       expect(await svc.getInvestigations()).toBe(first);
       expect(mockFetch).toHaveBeenCalledTimes(2);
-      clock.mockReturnValue(base + 24 * 60 * 60 * 1000 + 60_000);
+      clock.mockReturnValue(base + 24 * 60 * 60 * 1000 + 65_000);
       expect(await svc.getInvestigations()).toEqual(first);
       expect(mockFetch).toHaveBeenCalledTimes(3);
     } finally {
@@ -1422,7 +1429,7 @@ describe('getInvestigations caching (flat-file source)', () => {
     expect(first).toHaveLength(1);
     expect(first[0]!.nhtsaId).toBe('PE12345');
     expect(first[0]!.investigationType).toBe('PE');
-    expect(first[0]!.status).toBe('O'); // no closeDate → open
+    expect(first[0]!.status).toBe('O'); // no close date reported
     expect(first[0]!.makes).toEqual(['TOYOTA']);
     expect(first[0]!.models).toEqual(['CAMRY']);
     expect(first[0]!.components).toEqual(['BRAKES']);
@@ -1950,6 +1957,7 @@ describe('getInvestigationsWithin (#64)', () => {
       expect(await waited).toEqual({ kind: 'pending' });
 
       response.resolve(makeFlatInvZipResponse([ONE_INV_ROW]));
+      await vi.advanceTimersByTimeAsync(0);
       expect(await svc.getInvestigationsWithin()).toMatchObject({
         kind: 'ready',
         value: [{ nhtsaId: 'PE25001' }],

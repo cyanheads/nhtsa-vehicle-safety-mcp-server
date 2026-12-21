@@ -7,7 +7,7 @@
  * @module services/nhtsa/flat-file
  */
 
-import { type McpError, serviceUnavailable, timeout } from '@cyanheads/mcp-ts-core/errors';
+import { McpError, serviceUnavailable, timeout } from '@cyanheads/mcp-ts-core/errors';
 import { fetchWithTimeout, requestContextService } from '@cyanheads/mcp-ts-core/utils';
 import { Unzip, UnzipInflate } from 'fflate';
 
@@ -43,10 +43,10 @@ export interface FlatFileRow {
  * What {@link FlatFileCache.getWithin} found when its wait ended: the value, a load still
  * running, or the error of a load that failed.
  */
-export type BoundedLoad<T> =
-  | { kind: 'ready'; value: T }
-  | { kind: 'pending' }
-  | { kind: 'failed'; error: unknown };
+export type BoundedLoad<T> = LoadResult<T> | { kind: 'pending' };
+
+type LoadResult<T> =
+  { kind: 'ready'; value: T; staleNotice?: string } | { kind: 'failed'; error: unknown };
 
 /** Reads one flat file within the load that received it; see {@link FlatFileCache}. */
 export type ReadFlatFile = (url: string, onRow: (row: FlatFileRow) => void) => Promise<void>;
@@ -62,20 +62,45 @@ export interface FlatFileCacheOptions<T> {
   load: (read: ReadFlatFile) => Promise<T>;
   /** One deadline for a whole load: every slot wait, download, and parse inside it. */
   timeoutMs: number;
-  /** How long a loaded value is served, counted from the moment its load finished. */
+  /** How long a loaded value is fresh, counted from the moment its load finished. */
   ttlMs: number;
 }
 
+/** The HTTP client passes Retry-After through as delta-seconds or an HTTP date. */
+function retryAtMs(error: unknown): number {
+  const now = Date.now();
+  const floor = now + 60_000;
+  const header = error instanceof McpError ? error.data?.retryAfter : undefined;
+  if (typeof header !== 'string') return floor;
+  // Date.parse also accepts signed numbers and ISO dates. HTTP dates start with a weekday.
+  const seconds = /^\d+$/.test(header);
+  if (!seconds && (!/^(Mon|Tue|Wed|Thu|Fri|Sat|Sun)/i.test(header) || !header.includes(':')))
+    return floor;
+  const retry = seconds ? now + Number(header) * 1000 : Date.parse(header);
+  return Number.isFinite(retry) ? Math.max(floor, retry) : floor;
+}
+
+/** Keep each caller's error data separate, including when the same failure is replayed. */
+function callerError(error: unknown): unknown {
+  if (!(error instanceof McpError)) return error;
+  return new McpError(error.code, error.message, error.data, {
+    cause: error.cause,
+    ...(error.literals && { literals: error.literals }),
+  });
+}
+
 /**
- * A value built from NHTSA flat files, loaded on first use and cached for `ttlMs`. Concurrent
+ * A value built from NHTSA flat files, loaded on first use and refreshed after `ttlMs`. Concurrent
  * callers share one pending load. A caller's abort rejects only that caller: the load runs on
- * for the others and for the cache, bounded by its own `timeoutMs` deadline. A failed or
- * timed-out load caches nothing, so the next call starts a fresh one.
+ * for the others and for the cache, bounded by its own `timeoutMs` deadline. Expired data
+ * remains readable during refresh and through the cooldown after a failure.
  */
 export class FlatFileCache<T> {
   private cached: { fetchedAt: number; value: T } | undefined;
   private readonly options: FlatFileCacheOptions<T>;
-  private pending: Promise<T> | undefined;
+  private pending: Promise<LoadResult<T>> | undefined;
+  private failure: { error: unknown; retryAtMs: number } | undefined;
+  private waitElapsed = false;
 
   constructor(options: FlatFileCacheOptions<T>) {
     this.options = options;
@@ -86,55 +111,86 @@ export class FlatFileCache<T> {
    * Rejects with `signal.reason` when `signal` aborts, with a `Timeout` error when the load
    * misses its deadline, and with the load's own error otherwise.
    */
-  async get(signal?: AbortSignal): Promise<T> {
-    signal?.throwIfAborted();
-    if (this.cached && Date.now() - this.cached.fetchedAt < this.options.ttlMs) {
-      return this.cached.value;
-    }
-    this.pending ??= this.startLoad().finally(() => {
-      this.pending = undefined;
-    });
-    const pending = this.pending;
-    if (!signal) return await pending;
+  async get(signal?: AbortSignal, onStale?: (notice: string) => void): Promise<T> {
+    const result = await this.read(signal);
+    if (result.kind === 'failed') throw result.error;
+    if (result.staleNotice) onStale?.(result.staleNotice);
+    return result.value;
+  }
 
-    return await new Promise<T>((resolve, reject) => {
-      const cleanup = () => signal.removeEventListener('abort', onAbort);
-      const onAbort = () => {
-        cleanup();
-        reject(signal.reason);
+  private async read(signal?: AbortSignal): Promise<LoadResult<T>> {
+    signal?.throwIfAborted();
+    const now = Date.now();
+    const cached = this.cached;
+    if (cached && now - cached.fetchedAt < this.options.ttlMs)
+      return { kind: 'ready', value: cached.value };
+    if (this.failure && now >= this.failure.retryAtMs) this.failure = undefined;
+    if (cached) {
+      if (!this.failure) this.pending ??= this.refresh();
+      return {
+        kind: 'ready',
+        value: cached.value,
+        staleNotice: `${this.options.label} is stale. Last successful load: ${new Date(cached.fetchedAt).toISOString()}.`,
       };
+    }
+    if (this.failure) return { kind: 'failed', error: callerError(this.failure.error) };
+    this.pending ??= this.refresh();
+    const pending = this.pending;
+    let result: LoadResult<T>;
+    if (signal) {
+      const cancelled = Promise.withResolvers<never>();
+      const onAbort = () => cancelled.reject(signal.reason);
       signal.addEventListener('abort', onAbort, { once: true });
-      pending.then(
-        (value) => {
-          cleanup();
-          resolve(value);
-        },
-        (error: unknown) => {
-          cleanup();
-          reject(error);
-        },
-      );
-    });
+      try {
+        result = await Promise.race([pending, cancelled.promise]);
+      } finally {
+        signal.removeEventListener('abort', onAbort);
+      }
+    } else {
+      result = await pending;
+    }
+    return result.kind === 'failed' ? { kind: 'failed', error: callerError(result.error) } : result;
   }
 
   /**
    * {@link get}, waiting at most `waitMs` for the shared load. A load still running when the
-   * wait lapses resolves `pending` and runs on for the cache; a failed load resolves `failed`
+   * wait lapses resolves `pending` immediately for subsequent bounded callers until that
+   * load settles. A failed cold load resolves `failed`
    * with its error. Rejects only with `signal.reason` when `signal` aborts. For callers that
    * degrade instead of failing when the files are slow or unavailable.
    */
   async getWithin(waitMs: number, signal?: AbortSignal): Promise<BoundedLoad<T>> {
+    signal?.throwIfAborted();
+    if (this.waitElapsed) return { kind: 'pending' };
     /** A timer rather than `AbortSignal.timeout`, so fake timers drive it as they drive the load. */
     const wait = new AbortController();
-    const timer = setTimeout(() => wait.abort(), waitMs);
+    const timer = setTimeout(() => {
+      this.waitElapsed = true;
+      wait.abort();
+    }, waitMs);
     try {
-      const value = await this.get(signal ? AbortSignal.any([signal, wait.signal]) : wait.signal);
-      return { kind: 'ready', value };
+      return await this.read(signal ? AbortSignal.any([signal, wait.signal]) : wait.signal);
     } catch (error) {
       signal?.throwIfAborted();
-      return wait.signal.aborted ? { kind: 'pending' } : { kind: 'failed', error };
+      if (wait.signal.aborted) return { kind: 'pending' };
+      throw error;
     } finally {
       clearTimeout(timer);
+    }
+  }
+
+  /** A refresh can outlive every waiter. Settle failures as data even when nobody is waiting. */
+  private async refresh(): Promise<LoadResult<T>> {
+    try {
+      const value = await this.startLoad();
+      this.cached = { fetchedAt: Date.now(), value };
+      return { kind: 'ready', value };
+    } catch (error) {
+      this.failure = { error, retryAtMs: retryAtMs(error) };
+      return { kind: 'failed', error };
+    } finally {
+      this.pending = undefined;
+      this.waitElapsed = false;
     }
   }
 
@@ -146,11 +202,7 @@ export class FlatFileCache<T> {
       timeoutMs,
     );
     try {
-      const value = await load((url, onRow) =>
-        readFlatFile(url, onRow, deadline.signal, timeoutMs),
-      );
-      this.cached = { fetchedAt: Date.now(), value };
-      return value;
+      return await load((url, onRow) => readFlatFile(url, onRow, deadline.signal, timeoutMs));
     } catch (error) {
       if (!deadline.signal.aborted) throw error;
       throw timeout(`Loading ${label} did not finish within ${timeoutMs / 1000} s.`, undefined, {

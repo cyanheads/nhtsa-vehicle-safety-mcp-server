@@ -201,7 +201,7 @@ describe('investigation type and status names', () => {
   });
 
   it.each([
-    ['O', 'Open'],
+    ['O', 'No close date reported (status unknown)'],
     ['C', 'Closed'],
     ['X', 'X'],
   ])('status %j is named %j', (status, name) => {

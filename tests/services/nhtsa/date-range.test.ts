@@ -1,12 +1,24 @@
 /**
- * @fileoverview Calendar-date validation and inclusive comparison shared by both search tools.
+ * @fileoverview Calendar-date validation and inclusive comparison shared by NHTSA searches.
  * @module tests/services/nhtsa/date-range
  */
 
 import { describe, expect, it } from 'vitest';
-import { matchesDateRange, normalizeDateRange } from '@/services/nhtsa/date-range.js';
+import {
+  classifyDateRange,
+  matchesDateRange,
+  normalizeDateRange,
+} from '@/services/nhtsa/date-range.js';
 
 describe('calendar ranges', () => {
+  it('distinguishes an unknown date from a known date outside the range', () => {
+    const range = { after: '2024-02-29' };
+    expect(classifyDateRange(undefined, range)).toBe('unknown');
+    expect(classifyDateRange('2024-02-30', range)).toBe('unknown');
+    expect(classifyDateRange('2024-02-28', range)).toBe('outside');
+    expect(classifyDateRange('2024-02-29', range)).toBe('inside');
+  });
+
   it.each([undefined, {}, { after: '', before: ' \t' }])('normalizes inactive %j', (range) => {
     expect(normalizeDateRange(range, 'range')).toBeUndefined();
     expect(matchesDateRange(undefined, normalizeDateRange(range, 'range'))).toBe(true);

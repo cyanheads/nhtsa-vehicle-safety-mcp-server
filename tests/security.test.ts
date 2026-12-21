@@ -364,7 +364,7 @@ describe('secret leakage prevention', () => {
           investigationType: 'PE',
           investigationTypeName: 'Preliminary Evaluation',
           status: 'O',
-          statusName: 'Open',
+          statusName: 'No close date reported (status unknown)',
           makes: ['TOYOTA'],
           models: ['CAMRY'],
           years: [2020],

@@ -23,6 +23,7 @@ export const getSafetyRatings = tool('nhtsa_get_safety_ratings', {
   description:
     'Get NCAP crash test ratings and ADAS feature availability for a vehicle. Use when the user specifically wants crash test stars, rollover risk, or wants to compare safety features across vehicles. NCAP data available from 1990+, best coverage for 2011+.',
   annotations: { readOnlyHint: true },
+  inputAliases: { year: 'modelYear' },
   input: z.object({
     make: z
       .string()

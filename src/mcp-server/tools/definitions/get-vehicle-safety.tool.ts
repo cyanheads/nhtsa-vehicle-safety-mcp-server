@@ -161,8 +161,16 @@ const investigationSchema = z
       .describe(
         'Investigation type name (e.g., "Preliminary Evaluation"), or the code for a type without one',
       ),
-    status: z.string().optional().describe('Status code: "O" (open) or "C" (closed)'),
-    statusName: z.string().optional().describe('Status name'),
+    status: z
+      .string()
+      .optional()
+      .describe(
+        'Derived from the first row for this ID. "O" means no close date was reported and the current status is unknown. "C" means closed.',
+      ),
+    statusName: z
+      .string()
+      .optional()
+      .describe('“Closed” or “No close date reported (status unknown)”'),
     subject: z.string().optional().describe('Investigation subject'),
     openDate: z.string().optional().describe('Date the investigation opened (YYYY-MM-DD)'),
     closeDate: z
@@ -196,7 +204,7 @@ const sectionStatusSchema = z.object({
   investigations: z
     .enum(['available', 'unavailable'])
     .describe(
-      "Availability of defect investigation data in this response. Unavailable when NHTSA's investigation file failed to load, or was still loading 30 s into the call.",
+      'Unavailable when no cached investigation data exists and the load failed or a 30-second wait for it elapsed on this or an earlier call. Stale data stays available with a notice.',
     ),
 });
 
@@ -528,6 +536,7 @@ export const getVehicleSafety = tool('nhtsa_get_vehicle_safety', {
   description:
     'Get a comprehensive safety profile for a vehicle. Combines NCAP crash test ratings, recalls, a complaint summary, and the defect investigations covering the vehicle into a single response. Use as the default when asked about vehicle safety, reliability, or purchase decisions. Investigation rows omit summaries: read one with nhtsa_search_investigations by nhtsaId.',
   annotations: { readOnlyHint: true },
+  inputAliases: { year: 'modelYear' },
   input: z.object({
     make: z
       .string()
@@ -548,7 +557,7 @@ export const getVehicleSafety = tool('nhtsa_get_vehicle_safety', {
       .string()
       .optional()
       .describe(
-        'Guidance when no section matched the vehicle, or when recalls or complaints matched nothing while another section had records; empty NCAP ratings or investigations alone never trigger it. NHTSA can file one vehicle under different model names in each dataset, so the notice names the lookup that lists them and the tag marking the names each dataset uses; empty investigations take any listed name.',
+        'Includes the last successful load time when investigation data is stale. Also gives guidance when no section matched the vehicle, or when recalls or complaints matched nothing while another section had records. NHTSA can file one vehicle under different model names in each dataset, so the notice names the lookup that lists them and the tag marking the names each dataset uses. Empty NCAP ratings or investigations alone never trigger model-name guidance.',
       ),
   },
   enrichmentTrailer: { notice: { render: renderNotice } },
@@ -635,7 +644,8 @@ export const getVehicleSafety = tool('nhtsa_get_vehicle_safety', {
       complaints: complaintSummary?.totalCount,
       investigations: investigations?.length,
     });
-    if (notice) ctx.enrich.notice(notice);
+    const stale = investigationLoad.kind === 'ready' && investigationLoad.staleNotice;
+    if (notice || stale) ctx.enrich.notice([stale, notice].filter(Boolean).join(' '));
 
     return {
       ...(safetyRatings && { safetyRatings }),

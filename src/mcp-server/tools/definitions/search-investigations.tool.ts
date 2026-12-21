@@ -85,6 +85,7 @@ export const searchInvestigations = tool('nhtsa_search_investigations', {
   description:
     "Search NHTSA defect investigations — Preliminary Evaluations (PE), Engineering Analyses (EA), Defect Petitions (DP), Recall Queries (RQ), Audit Queries (AQ), and additional ODI types — newest-opened first. make, model, and modelYear match the investigation's vehicle associations, all on the same association; component matches its affected components. All filters are ANDed. Search rows leave out the full summary unless includeSummary is true. Use nhtsaId to fetch one investigation by its exact ID with its full summary — including the investigationId nhtsa_search_recalls returns for a campaign. recallCampaigns lists the recall campaigns NHTSA links to an investigation; pass any to nhtsa_search_recalls as campaignNumber.",
   annotations: { readOnlyHint: true },
+  inputAliases: { year: 'modelYear' },
   input: z.object({
     nhtsaId: z
       .string()
@@ -130,7 +131,9 @@ export const searchInvestigations = tool('nhtsa_search_investigations', {
     status: z
       .enum(['O', 'C'])
       .optional()
-      .describe('Filter by status: "O" (Open) or "C" (Closed). Omit to include both.'),
+      .describe(
+        'Filter by the first row’s close date. "O" means no close date reported (status unknown), "C" means closed. Omit to include both.',
+      ),
     openDateRange: dateRangeSchema
       .optional()
       .describe(
@@ -139,7 +142,7 @@ export const searchInvestigations = tool('nhtsa_search_investigations', {
     closeDateRange: dateRangeSchema
       .optional()
       .describe(
-        'Inclusive closed-date bounds in calendar-valid YYYY-MM-DD. Active bounds exclude investigations without a usable close date, including open investigations.',
+        'Inclusive closed-date bounds in calendar-valid YYYY-MM-DD. Active bounds exclude investigations without a usable close date (status "O").',
       ),
     includeSummary: z
       .boolean()
@@ -173,8 +176,16 @@ export const searchInvestigations = tool('nhtsa_search_investigations', {
             nhtsaId: z.string().optional().describe('NHTSA investigation ID'),
             investigationType: z.string().optional().describe('Investigation type code'),
             investigationTypeName: z.string().optional().describe('Investigation type name'),
-            status: z.string().optional().describe('Status code (O=Open, C=Closed)'),
-            statusName: z.string().optional().describe('Status name'),
+            status: z
+              .string()
+              .optional()
+              .describe(
+                'Derived from the first row for this ID. "O" means no close date was reported and the current status is unknown. "C" means closed.',
+              ),
+            statusName: z
+              .string()
+              .optional()
+              .describe('“Closed” or “No close date reported (status unknown)”'),
             makes: z.array(z.string()).optional().describe('Associated vehicle makes'),
             models: z.array(z.string()).optional().describe('Associated vehicle models'),
             years: z
@@ -221,7 +232,7 @@ export const searchInvestigations = tool('nhtsa_search_investigations', {
       .string()
       .optional()
       .describe(
-        'Guidance when no investigations match the filters or investigationType is not a recognized type, when the requested page overshoots the result set, when limit was lowered to the page maximum, or when search rows omit summaries.',
+        'Guidance when no investigations match the filters or investigationType is not a recognized type, when the requested page overshoots the result set, when limit was lowered to the page maximum, or when search rows omit summaries. Includes the last successful load time when investigation data is stale.',
       ),
   },
   enrichmentTrailer: { notice: { render: renderNotice } },
@@ -300,7 +311,8 @@ export const searchInvestigations = tool('nhtsa_search_investigations', {
       : undefined;
 
     // The service hands the records over newest-opened first; every filter below keeps that order.
-    const loaded = await svc.getInvestigations(ctx.signal);
+    const notices: string[] = [];
+    const loaded = await svc.getInvestigations(ctx.signal, (notice) => notices.push(notice));
     let investigations = loaded;
 
     if (input.nhtsaId) {
@@ -368,7 +380,6 @@ export const searchInvestigations = tool('nhtsa_search_investigations', {
     const effectiveQuery = appliedFilters.length > 0 ? appliedFilters.join(', ') : '(all)';
     ctx.enrich({ effectiveQuery });
 
-    const notices: string[] = [];
     const clamped = limitClampNotice(pageLimit, { offset, returned: page.length, totalCount });
     if (clamped) notices.push(clamped);
     if (totalCount === 0) {

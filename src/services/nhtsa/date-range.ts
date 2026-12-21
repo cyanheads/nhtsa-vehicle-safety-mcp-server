@@ -1,5 +1,5 @@
 /**
- * @fileoverview Shared inclusive calendar-date ranges for recall and investigation filters.
+ * @fileoverview Shared inclusive calendar-date ranges for NHTSA searches.
  * @module services/nhtsa/date-range
  */
 
@@ -55,9 +55,18 @@ export function normalizeDateRange(
 
 /** Missing or unusable record dates are excluded only while a bound is active. */
 export function matchesDateRange(date: string | undefined, range: DateRange | undefined): boolean {
-  if (!range) return true;
-  if (!date || !calendarDate.safeParse(date).success) return false;
-  return (!range.after || date >= range.after) && (!range.before || date <= range.before);
+  return !range || classifyDateRange(date, range) === 'inside';
+}
+
+/** Distinguish missing or invalid dates from records known to fall outside an active range. */
+export function classifyDateRange(
+  date: string | undefined,
+  range: DateRange,
+): 'unknown' | 'outside' | 'inside' {
+  if (!date || !calendarDate.safeParse(date).success) return 'unknown';
+  if ((range.after && date < range.after) || (range.before && date > range.before))
+    return 'outside';
+  return 'inside';
 }
 
 /** Echo only active bounds so clients can distinguish filtering from an upstream miss. */

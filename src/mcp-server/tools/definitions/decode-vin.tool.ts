@@ -230,6 +230,7 @@ export const decodeVin = tool('nhtsa_decode_vin', {
   description:
     'Decode Vehicle Identification Numbers to extract make, model, year, body type, engine, manufacturing details, and safety equipment: airbags, stability and braking systems, tire pressure monitoring, and the driver-assistance features VPIC records for the configuration, such as automatic emergency braking, lane keeping, blind spot warning, backup camera, and adaptive cruise control. Pass one VIN, or several as an array or in one string separated by spaces, semicolons, or commas. Partial VINs are accepted, with * for unknown positions; send each partial VIN as its own string or array entry. A call decodes up to 50 VINs; VINs past the first 50 come back in deferredVins to pass back as vin.',
   annotations: { readOnlyHint: true },
+  inputAliases: { year: 'modelYear', vins: 'vin' },
   input: z.object({
     vin: z
       .union([

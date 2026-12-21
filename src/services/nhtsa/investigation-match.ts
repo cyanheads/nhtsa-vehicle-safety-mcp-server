@@ -21,7 +21,7 @@ export const INVESTIGATION_TYPE_MAP: ReadonlyMap<string, string> = new Map([
 ]);
 
 const STATUS_MAP: ReadonlyMap<string, string> = new Map([
-  ['O', 'Open'],
+  ['O', 'No close date reported (status unknown)'],
   ['C', 'Closed'],
 ]);
 
@@ -35,7 +35,7 @@ export function investigationTypeName(code: string): string {
   return INVESTIGATION_TYPE_MAP.get(code) ?? code;
 }
 
-/** The status's name ("Open", "Closed"), or the code itself for any other status. */
+/** A missing close date alone cannot establish whether the investigation is still open. */
 export function investigationStatusName(status: string): string {
   return STATUS_MAP.get(status) ?? status;
 }

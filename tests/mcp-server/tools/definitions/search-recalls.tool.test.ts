@@ -502,6 +502,7 @@ describe('searchRecalls — broad search (#37)', () => {
         offset: 0,
       },
       expect.anything(),
+      expect.any(Function),
     );
     expect(mockService.getRecallCampaigns).not.toHaveBeenCalled();
     expect(mockService.getRecallsByVehicle).not.toHaveBeenCalled();
@@ -557,6 +558,7 @@ describe('searchRecalls — broad search (#37)', () => {
     expect(mockService.searchRecallFiles).toHaveBeenCalledWith(
       expect.objectContaining({ ...query, limit: 20, offset: 0 }),
       expect.anything(),
+      expect.any(Function),
     );
     expect(mockService.getRecallsByVehicle).not.toHaveBeenCalled();
     expect(result.structuredContent).toMatchObject({ effectiveQuery, returned: 1 });
@@ -723,6 +725,7 @@ describe('searchRecalls — broad search (#37)', () => {
     expect(mockService.searchRecallFiles).toHaveBeenCalledWith(
       expect.objectContaining({ limit: 50, offset: 60 }),
       expect.anything(),
+      expect.any(Function),
     );
     expect(result.structuredContent).toMatchObject({
       limit: 50,

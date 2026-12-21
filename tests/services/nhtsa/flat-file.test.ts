@@ -177,7 +177,14 @@ describe('FlatFileCache rows', () => {
 });
 
 describe('FlatFileCache failures', () => {
-  it('surfaces an upstream HTTP error, caches nothing, and loads on the next call', async () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    return () => {
+      vi.useRealTimers();
+    };
+  });
+
+  it('surfaces an upstream HTTP error and loads after cooldown', async () => {
     serve(() => new Response('Service Unavailable', { status: 503 }));
     const cache = rowsCache();
 
@@ -188,6 +195,7 @@ describe('FlatFileCache failures', () => {
       code: JsonRpcErrorCode.ServiceUnavailable,
       data: { status: 503 },
     });
+    vi.setSystemTime(Date.now() + 60_000);
     serve(() => streamed(zipOf('ok\t1\n')));
     expect(await cache.get()).toEqual([['ok', '1']]);
     expect(mockFetch).toHaveBeenCalledTimes(2);
@@ -218,6 +226,7 @@ describe('FlatFileCache failures', () => {
     expect(error).toBeInstanceOf(McpError);
     expect(error).toMatchObject({ code: JsonRpcErrorCode.ServiceUnavailable });
     expect((error as McpError).cause).toBe(dropped);
+    vi.setSystemTime(Date.now() + 60_000);
     serve(() => streamed(zipOf('ok\t1\n')));
     expect(await cache.get()).toEqual([['ok', '1']]);
   });
@@ -242,7 +251,7 @@ describe('FlatFileCache failures', () => {
       () => streamed(valid.slice(0, Math.floor((dataStart + dataEnd) / 2)), 64),
     ],
     ['corrupt compressed data', () => streamed(corrupt, 64)],
-  ])('rejects %s as an unreadable archive and retries on the next call', async (_label, body) => {
+  ])('rejects %s as an unreadable archive and retries after cooldown', async (_label, body) => {
     serve(body);
     const cache = rowsCache();
 
@@ -254,6 +263,9 @@ describe('FlatFileCache failures', () => {
       message: 'NHTSA bulk file FLAT_TEST.zip is not a readable ZIP archive.',
     });
     serve(() => streamed(valid));
+    vi.setSystemTime(Date.now() + 59_999);
+    await expect(cache.get()).rejects.toMatchObject({ code: JsonRpcErrorCode.ServiceUnavailable });
+    vi.setSystemTime(Date.now() + 1);
     expect(await cache.get()).toHaveLength(500);
   });
 
@@ -261,7 +273,7 @@ describe('FlatFileCache failures', () => {
     ['an empty entry', ''],
     ['an entry of blank lines', '\n\r\n\n'],
   ])(
-    'rejects an archive with %s as holding no rows and retries on the next call',
+    'rejects an archive with %s as holding no rows and retries after cooldown',
     async (_label, text) => {
       serve(() => streamed(zipOf(text)));
       const cache = rowsCache();
@@ -273,6 +285,7 @@ describe('FlatFileCache failures', () => {
         code: JsonRpcErrorCode.ServiceUnavailable,
         message: 'NHTSA bulk file FLAT_TEST.zip holds no rows.',
       });
+      vi.setSystemTime(Date.now() + 60_000);
       serve(() => streamed(zipOf('ok\t1\n')));
       expect(await cache.get()).toEqual([['ok', '1']]);
     },
@@ -496,6 +509,8 @@ describe('FlatFileCache shared load', () => {
       expect(await cache.get()).toBe(first);
 
       clock.mockReturnValue(start + 5_000 + 60_000);
+      expect(await cache.get()).toBe(first);
+      await settle();
       expect(await cache.get()).toEqual([['load', '2']]);
       expect(mockFetch).toHaveBeenCalledTimes(2);
     } finally {
@@ -505,6 +520,91 @@ describe('FlatFileCache shared load', () => {
 });
 
 describe('FlatFileCache bounded wait', () => {
+  it('keeps a cold 429 classified and honors its raw Retry-After header', async () => {
+    serve(() => new Response(null, { status: 429, headers: { 'Retry-After': '180' } }));
+    await expect(rowsCache().get()).rejects.toMatchObject({
+      code: JsonRpcErrorCode.RateLimited,
+      data: { retryAfter: '180' },
+    });
+  });
+
+  it.each([
+    ['180', 180_000],
+    ['Thu, 01 Jan 2026 00:02:00 GMT', 120_000],
+    ['1', 60_000],
+    ['1.5', 60_000],
+    ['-2099', 60_000],
+    ['2099-01-01', 60_000],
+    ['invalid', 60_000],
+  ] as const)('holds a cold failure for Retry-After %s and recovers', async (header, delay) => {
+    vi.useFakeTimers({ now: Date.UTC(2026, 0, 1) });
+    try {
+      const cache = rowsCache();
+      serve(() => new Response(null, { status: 429, headers: { 'Retry-After': header } }));
+      await expect(cache.get()).rejects.toMatchObject({ code: JsonRpcErrorCode.RateLimited });
+      serve(() => streamed(zipOf('ok')));
+      await vi.advanceTimersByTimeAsync(delay - 1);
+      expect(await cache.getWithin(30_000)).toMatchObject({
+        kind: 'failed',
+        error: { code: JsonRpcErrorCode.RateLimited },
+      });
+      await expect(cache.get()).rejects.toMatchObject({ code: JsonRpcErrorCode.RateLimited });
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await cache.get()).toEqual([['ok']]);
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps caller metadata off shared and cached HTTP failures', async () => {
+    serve(() => new Response(null, { status: 503 }));
+    const cache = rowsCache();
+    const [first, second] = await Promise.all([cache.getWithin(30_000), cache.getWithin(30_000)]);
+    if (first.kind !== 'failed' || !(first.error instanceof McpError) || !first.error.data)
+      throw new Error('Expected HTTP failure');
+    first.error.data.requestId = 'first-caller';
+    for (const other of [second, await cache.getWithin(30_000)]) {
+      expect(other).toMatchObject({ kind: 'failed', error: { data: { status: 503 } } });
+      expect(other).not.toHaveProperty('error.data.requestId', 'first-caller');
+    }
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('serves stale immediately throughout a stalled refresh and its timeout cooldown', async () => {
+    vi.useFakeTimers({ now: Date.UTC(2026, 0, 1) });
+    try {
+      serve(() => streamed(zipOf('first')));
+      const cache = rowsCache();
+      await cache.get();
+      await vi.advanceTimersByTimeAsync(60_000);
+      mockFetch.mockImplementation((_url, init) => stalled(init));
+      const reads = vi.fn();
+      const results = Promise.all(
+        Array.from({ length: 5 }, () => cache.getWithin(30_000).then(reads)),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(reads).toHaveBeenCalledTimes(5);
+      await results;
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(120_000 + 59_999);
+      expect(await cache.getWithin(30_000)).toMatchObject({
+        kind: 'ready',
+        value: [['first']],
+        staleNotice: expect.stringContaining('2026-01-01T00:00:00.000Z'),
+      });
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+      serve(() => streamed(zipOf('second')));
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await cache.get()).toEqual([['first']]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await cache.getWithin(30_000)).toEqual({ kind: 'ready', value: [['second']] });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('returns the value when the load finishes inside the wait', async () => {
     serve(() => streamed(zipOf('in\ttime\n')));
 
@@ -536,10 +636,18 @@ describe('FlatFileCache bounded wait', () => {
         await vi.advanceTimersByTimeAsync(1);
 
         expect(await waited).toEqual({ kind: 'pending' });
+        const again = vi.fn();
+        const second = cache.getWithin(30_000, signal).then(again);
+        await vi.advanceTimersByTimeAsync(0);
+        const immediate = again.mock.calls.length;
         const [, init] = mockFetch.mock.calls[0] as [string, RequestInit];
         expect(init.signal?.aborted).toBe(false);
 
         response.resolve(streamed(zipOf('loaded\tlater\n')));
+        await cache.get();
+        await second;
+        expect(immediate).toBe(1);
+        expect(again).toHaveBeenCalledWith({ kind: 'pending' });
         expect(await cache.getWithin(30_000)).toEqual({
           kind: 'ready',
           value: [['loaded', 'later']],

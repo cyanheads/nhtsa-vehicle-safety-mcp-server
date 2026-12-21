@@ -15,6 +15,12 @@ import {
   resolveLimit,
 } from '@/mcp-server/tools/request-cap.js';
 import {
+  classifyDateRange,
+  dateRangeSchema,
+  describeDateRange,
+  normalizeDateRange,
+} from '@/services/nhtsa/date-range.js';
+import {
   formatText,
   nextPageHint,
   outOfBoundsMessage,
@@ -95,6 +101,7 @@ export const searchComplaints = tool('nhtsa_search_complaints', {
   description:
     'Search consumer safety complaints filed with NHTSA for a specific vehicle. Returns a component breakdown over all matching complaints plus a paginated slice of the most recent complaints. Use for common problems, failure patterns, or owner-reported issues.',
   annotations: { readOnlyHint: true },
+  inputAliases: { year: 'modelYear' },
   input: z.object({
     make: z.string().trim().min(1).describe('Nonblank vehicle manufacturer.'),
     model: z.string().trim().min(1).describe('Nonblank vehicle model.'),
@@ -104,6 +111,11 @@ export const searchComplaints = tool('nhtsa_search_complaints', {
       .optional()
       .describe(
         'Filter to complaints naming a component (e.g., "ENGINE", "AIR BAGS", "SERVICE BRAKES, HYDRAULIC"). Matches case-insensitively within each component name a complaint lists, so "BRAKES" matches "SERVICE BRAKES, HYDRAULIC". Omit to see all.',
+      ),
+    dateRange: dateRangeSchema
+      .optional()
+      .describe(
+        'Filter by dateComplaintFiled, independently of the incident date. Either inclusive bound excludes complaints with missing or invalid filing dates.',
       ),
     limit: limitSchema()
       .optional()
@@ -184,18 +196,30 @@ export const searchComplaints = tool('nhtsa_search_complaints', {
   enrichment: {
     effectiveQuery: z
       .string()
-      .describe(
-        '"make model modelYear" with optional component filter applied, as the server used it.',
-      ),
+      .describe('"make model modelYear" with optional component and filing date filters applied.'),
     notice: z
       .string()
       .optional()
       .describe(
-        'Guidance when no complaints match the vehicle (NHTSA may file them under another model name), when the component filter excludes every complaint, when the requested page overshoots the result set, or when limit was lowered to the page maximum.',
+        'Guidance when no complaints match the vehicle (NHTSA may file them under another model name), when the component filter or filing date range excludes every complaint, when the requested page overshoots the result set, or when limit was lowered to the page maximum. Also counts complaints excluded because their filing dates are unknown.',
       ),
   },
   enrichmentTrailer: { notice: { render: renderNotice } },
   errors: [
+    {
+      reason: 'invalid_date',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A dateRange bound is not a calendar-valid YYYY-MM-DD date.',
+      recovery: 'Use calendar-valid YYYY-MM-DD dates, for example 2024-02-29.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'inverted_date_range',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'dateRange.after is later than dateRange.before.',
+      recovery: 'Set after on or before before, or omit a bound.',
+      thrownBy: 'service',
+    },
     {
       reason: 'limit_too_large',
       code: JsonRpcErrorCode.ValidationError,
@@ -205,6 +229,7 @@ export const searchComplaints = tool('nhtsa_search_complaints', {
   ],
 
   async handler(input, ctx) {
+    const dateRange = normalizeDateRange(input.dateRange, 'dateRange');
     input = { ...input, component: input.component?.trim() || undefined };
     const pageLimit = resolveLimit(ctx, PAGE, input.limit);
     if (pageLimit.kind === 'rejected') {
@@ -220,11 +245,19 @@ export const searchComplaints = tool('nhtsa_search_complaints', {
       ctx.signal,
     );
     const filter = input.component?.toUpperCase();
-    const complaints = filter
+    const componentMatches = filter
       ? onFile.filter((c) =>
           splitComponentNames(c.components).some((name) => name.toUpperCase().includes(filter)),
         )
       : onFile;
+    let unknownDates = 0;
+    const complaints = dateRange
+      ? componentMatches.filter(({ dateComplaintFiled }) => {
+          const status = classifyDateRange(dateComplaintFiled, dateRange);
+          if (status === 'unknown') unknownDates++;
+          return status === 'inside';
+        })
+      : componentMatches;
 
     const breakdown = buildComponentBreakdown(complaints);
 
@@ -246,9 +279,13 @@ export const searchComplaints = tool('nhtsa_search_complaints', {
       limit,
     });
 
-    const effectiveQuery = input.component
-      ? `${input.make} ${input.model} ${input.modelYear} component=${input.component}`
-      : `${input.make} ${input.model} ${input.modelYear}`;
+    const effectiveQuery = [
+      `${input.make} ${input.model} ${input.modelYear}`,
+      input.component && `component=${input.component}`,
+      describeDateRange('dateRange', dateRange),
+    ]
+      .filter(Boolean)
+      .join(' ');
     ctx.enrich({ effectiveQuery });
     const notices: string[] = [];
     const clamped = limitClampNotice(pageLimit, {
@@ -257,13 +294,28 @@ export const searchComplaints = tool('nhtsa_search_complaints', {
       totalCount: complaints.length,
     });
     if (clamped) notices.push(clamped);
+    if (unknownDates > 0) {
+      notices.push(
+        unknownDates === 1
+          ? 'Excluded 1 complaint with an unknown filing date.'
+          : `Excluded ${unknownDates} complaints with unknown filing dates.`,
+      );
+    }
     if (onFile.length === 0) {
       notices.push(
         'No complaints found. This vehicle may have no complaints on file, or NHTSA may list them under another model name. List the names with nhtsa_lookup_vehicles operation="dataset_models" for this make and model year, then search complaints under each.',
       );
+    } else if (componentMatches.length === 0) {
+      notices.push(
+        dateRange
+          ? 'The vehicle has complaints, but none match the component filter. Omit component and dateRange to see all complaints.'
+          : 'The vehicle has complaints, but none match the component filter. Omit component to see every component on file for this vehicle.',
+      );
     } else if (complaints.length === 0) {
       notices.push(
-        'The vehicle has complaints, but none match the component filter. Omit component to see every component on file for this vehicle.',
+        unknownDates === componentMatches.length
+          ? 'Omit dateRange to include complaints with unknown filing dates.'
+          : 'No known filing dates match the filing date range. Broaden or omit dateRange to see more complaints.',
       );
     } else if (page.length === 0) {
       notices.push(outOfBoundsMessage({ offset, limit, totalCount: complaints.length }));
