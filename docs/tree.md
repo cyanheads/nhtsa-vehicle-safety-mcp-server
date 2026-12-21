@@ -1,6 +1,6 @@
 # nhtsa-vehicle-safety-mcp-server - Directory Structure
 
-Generated on: 2026-11-16 05:31:55
+Generated on: 2026-12-21 15:19:34
 
 ```text
 nhtsa-vehicle-safety-mcp-server/
@@ -211,10 +211,12 @@ nhtsa-vehicle-safety-mcp-server/
 │   │       ├── recall-index.test.ts
 │   │       └── types.test.ts
 │   ├── tools/
+│   ├── bulk-freshness.test.ts
 │   ├── error-envelope.test.ts
 │   ├── index.http-session.test.ts
 │   ├── index.session-mode.test.ts
 │   ├── index.skills.test.ts
+│   ├── input-aliases.test.ts
 │   ├── packaging.test.ts
 │   └── security.test.ts
 ├── .dockerignore
@@ -240,6 +242,7 @@ nhtsa-vehicle-safety-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 
