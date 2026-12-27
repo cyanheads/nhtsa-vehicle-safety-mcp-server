@@ -56,7 +56,7 @@ All eight tools accept `year` for `modelYear`. `nhtsa_decode_vin` also accepts `
 
 - Combines NCAP crash test ratings, recall history, complaint summary, and the defect investigations covering the vehicle in a single response
 - Frontal crash, side crash, and rollover ratings per vehicle variant
-- Full recall text by default. `includeSummary: false` keeps consequences, advisories and notes where there is no summary. Each recall's `omittedText` names the available fields left out. Look up the campaign to read them
+- Full recall text by default. `includeSummary: false` keeps consequences and advisories. It also keeps notes when there is no summary. If a row leaves out available text, `omittedText` names those fields. Look up the campaign to read them
 - Complaint breakdown by component with crash, fire, injury, and death counts
 - Investigations list every match newest-opened first, each with `matchedModels` (the model names that matched) and no summary. Read available summaries with `nhtsa_search_investigations` by `nhtsaId`
 - Returns `sectionStatus` (available/partial/unavailable per section; investigations are available/unavailable) plus `warnings` so a partial NHTSA outage or a still-loading investigation file is not mistaken for a clean record
