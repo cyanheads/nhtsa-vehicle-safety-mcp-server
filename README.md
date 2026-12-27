@@ -1,13 +1,13 @@
 <div align="center">
   <h1>@cyanheads/nhtsa-vehicle-safety-mcp-server</h1>
-  <p><b>Decode VINs, search recalls, complaints, crash ratings, and investigations via MCP. STDIO or Streamable HTTP.</b>
-  <div>7 Tools</div>
+  <p><b>Decode VINs and search recalls, bulletins, complaints, crash ratings and investigations via MCP. STDIO or Streamable HTTP.</b>
+  <div>8 Tools</div>
   </p>
 </div>
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.12.1-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/nhtsa-vehicle-safety-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-2.6.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/nhtsa-vehicle-safety-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/nhtsa-vehicle-safety-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.12.1-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/nhtsa-vehicle-safety-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-2.6.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/nhtsa-vehicle-safety-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/nhtsa-vehicle-safety-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.5.0-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -29,14 +29,15 @@
 
 ## Overview
 
-Vehicle safety data from NHTSA: recalls, consumer complaints, NCAP crash ratings, defect investigations, and VIN decoding. Get a full safety picture for any make, model, and year in one call, or decode a VIN.
+Check a U.S. vehicle's safety record by make, model and year, or start with a VIN. Follow NHTSA campaigns and investigations to their source documents and check manufacturer bulletins for repairs and warranty extensions.
 
 ### Tools
 
 | Tool | Description |
 |:---|:---|
 | `nhtsa_get_vehicle_safety` | Comprehensive safety profile combining crash test ratings, recalls, complaint summary, and defect investigations with per-section availability status. |
-| `nhtsa_search_recalls` | Search recall campaigns by campaign number, by vehicle, or across all campaigns by make, model, model year, and received date. |
+| `nhtsa_search_recalls` | Find campaigns by vehicle, date, component or advisory. Look up a campaign for affected products, repair counts and documents. |
+| `nhtsa_search_bulletins` | Search manufacturer communications by vehicle and look up covered products and documents by NHTSA ID. |
 | `nhtsa_search_complaints` | Consumer safety complaints with component breakdown and severity stats. |
 | `nhtsa_get_safety_ratings` | NCAP crash test ratings and ADAS feature availability. |
 | `nhtsa_decode_vin` | Decode VINs for make, model, year, engine, safety equipment, and driver-assistance features (50 decoded per call). |
@@ -45,15 +46,19 @@ Vehicle safety data from NHTSA: recalls, consumer complaints, NCAP crash ratings
 
 ## Capability reference
 
-All seven tools accept `year` for `modelYear`. `nhtsa_decode_vin` also accepts `vins` for `vin`. Use one spelling per field. Tool schemas list the canonical names.
+All eight tools accept `year` for `modelYear`. `nhtsa_decode_vin` also accepts `vins` for `vin`. Use one spelling per field. Tool schemas list the canonical names.
+
+- Vehicle names accept pasted dash variants and nonbreaking spaces. Local comparisons also recognize curly quotes. In bulk data, whole makes ignore spaces and hyphens (`Mercedes-Benz` matches `Mercedes Benz`). Model separators still matter.
+- In complaints, bulletins and investigations, `query` requires every term in any order, ignoring case. Terms match within words. Put phrases in double quotes, as in `"rod bearing" stall`.
+- Document lists give the title, direct URL and optional `postedDate`, newest first. When requested, `documents: []` means NHTSA listed none. A missing list with a notice means the links were unavailable.
 
 ### `nhtsa_get_vehicle_safety` <sub>tool</sub>
 
 - Combines NCAP crash test ratings, recall history, complaint summary, and the defect investigations covering the vehicle in a single response
 - Frontal crash, side crash, and rollover ratings per vehicle variant
-- Recall consequence text plus the do-not-drive, park-outside, and over-the-air-update advisories; `summary`, `consequence`, `remedy`, and `notes` are omitted when the record leaves them blank
+- Full recall text by default. `includeSummary: false` keeps consequences, advisories and notes where there is no summary. Each recall's `omittedText` names the available fields left out. Look up the campaign to read them
 - Complaint breakdown by component with crash, fire, injury, and death counts
-- Investigations list every match newest-opened first, each with `matchedModels` (the model names that matched) and no summary; read one with `nhtsa_search_investigations` by `nhtsaId`
+- Investigations list every match newest-opened first, each with `matchedModels` (the model names that matched) and no summary. Read available summaries with `nhtsa_search_investigations` by `nhtsaId`
 - Returns `sectionStatus` (available/partial/unavailable per section; investigations are available/unavailable) plus `warnings` so a partial NHTSA outage or a still-loading investigation file is not mistaken for a clean record
 - When recalls or complaints come back empty, a `notice` points at `nhtsa_lookup_vehicles` with `operation="dataset_models"` and the tags to search each dataset under (`recalls`, `products`, `ncap`), because NHTSA can file one vehicle under different model names in each dataset
 
@@ -61,13 +66,21 @@ All seven tools accept `year` for `modelYear`. `nhtsa_decode_vin` also accepts `
 
 ### `nhtsa_search_recalls` <sub>tool</sub>
 
-- Three modes: `campaignNumber`; `make` + `model` + `modelYear` together; or a broad search with any other combination of `make`, `model`, `modelYear`, and `dateRange`. `campaignNumber` is mutually exclusive with the vehicle fields
-- Campaign lookups return every make/model the campaign covers, plus the ODI investigation that preceded it; a 6-character number (e.g., `00V419`) returns every campaign it covers
-- Broad search returns campaigns newest received date first with an exact `totalCount`, up to 50 per page (default 20) with `limit` and `offset`, and a larger `limit` is lowered to 50 with a `notice`; both are rejected with the other two modes. A campaign matches when one of its vehicle records carries every vehicle filter, compared against whole make and model names, ignoring case
-- Broad rows leave out `summary`, `consequence`, `remedy`, and `notes` unless `includeSummary: true` (pair with a small `limit`); campaign and vehicle lookups always return them and accept `includeSummary` without effect. A broad page whose rows lost text carries a `notice` naming a `campaignNumber` lookup and `includeSummary`
-- NHTSA may file a vehicle's recalls under several model names: list them with `nhtsa_lookup_vehicles` `operation="dataset_models"` and search under the names tagged `recalls`. A broad search's received date can fall one day before the date the other modes report for the same campaign
-- Optional inclusive `dateRange` bounds (`after`/`before`, calendar-valid `YYYY-MM-DD`) apply in every mode; blank bounds are unset
-- Includes do-not-drive advisories, park-outside warnings, and OTA update availability (never set by a broad search), and NHTSA's `notes` on the campaign
+- `campaignNumber` returns every affected product, plus the ODI investigation ID when linked. A short number (`00V419`) returns each matching full campaign separately. Omit vehicle and paging fields. Set `includeDocuments: true` for links
+- Campaign lookups include `completion` from the latest submitted quarterly or annual report when available. Keep the reporting period and submission date with counts of units involved, remedied, unreachable and removed. Missing counts are unknown. Campaign totals cannot establish an individual VIN's repair status
+- `make`, `model` and `modelYear` together return all vehicle recalls in NHTSA order. Supply either `limit` or `offset` to request a newest-first page (`pageScope: "vehicle"`). Both vehicle and campaign lookups keep available text regardless of `includeSummary`
+- Broad searches need at least one vehicle field, date bound, `component` or `advisory`, with no campaign number and fewer than three vehicle fields. Vehicle criteria match one association, using whole names. Only broad searches accept `component` (substring of any one campaign component) and `advisory` (`do_not_drive` or `park_outside`). The API may show a different component on lookup
+- Broad pages show all campaign components and omit `summary`, `consequence`, `remedy` and `notes` unless `includeSummary: true`. Recall text preserves link destinations and superscript text without the surrounding tags. Only API lookups can report over-the-air updates
+- Broad and vehicle pages sort newest received first, with exact `totalCount`, `offset` and `limit` (default 20, maximum 50). Inclusive `dateRange` bounds (`after`/`before`, calendar-valid `YYYY-MM-DD`) apply in every mode. Blank bounds are unset
+- Check names tagged `recalls` in `nhtsa_lookup_vehicles` (`dataset_models`). One vehicle can have several. A broad search's received date can fall one day before the date reported by either lookup
+
+---
+
+### `nhtsa_search_bulletins` <sub>tool</sub>
+
+- Supply `make`, `model` and `modelYear` for technical service bulletins and other manufacturer communications in NHTSA order. Page with `offset` and `limit` (default 20, maximum 50). NHTSA's list can lag or omit communications
+- Combine `query` across the summary and manufacturer bulletin number with a `component` substring and inclusive `dateRange` on the communication date. A bound excludes unknown dates
+- Send the numeric NHTSA communication ID (`nhtsaId`) alone for covered products and document links. Check the documents for warranty terms and repair details the summary may omit
 
 ---
 
@@ -76,14 +89,15 @@ All seven tools accept `year` for `modelYear`. `nhtsa_decode_vin` also accepts `
 - Use `dateRange.after` or `dateRange.before` (inclusive `YYYY-MM-DD`) to filter by filing date (`dateComplaintFiled`). Blank bounds are unset. With a bound, a `notice` flags matching complaints excluded for missing or unusable filing dates
 - Component breakdown covers every matching complaint regardless of pagination; up to 50 complaint narratives per page (default 20), offset pagination, sorted by filing date descending. A larger `limit` is lowered to 50 with a `notice` naming the next `offset` (see `NHTSA_CLAMP_LIMITS`)
 - Optional `component` filter matches case-insensitively within each component name a complaint lists (e.g., "ENGINE", "AIR BAGS"); component names can themselves contain ", " (e.g., "SERVICE BRAKES, HYDRAULIC")
-- Every component line includes crash, fire, injury, and death totals, including zeros; individual complaints preserve fields NHTSA actually reported
+- Combine a narrative `query` with `severity`, component and filing dates. A report needs any selected outcome in `severity` (`crash`, `fire`, `injury`, `death`). An empty array leaves outcomes unfiltered
+- On every page, `crashCount` and `fireCount` count matching reports, while `injuryCount` and `deathCount` sum reported people. Each complaint counts once overall and under each component it names
 - An incident date NHTSA reported that the complaint's own filing date or model year rules out is disclosed as `unreliableIncidentDate` rather than served as the incident date
 
 ---
 
 ### `nhtsa_get_safety_ratings` <sub>tool</sub>
 
-- Accepts either make + model + modelYear, or a follow-up `vehicleId` from an earlier result; combining the modes is rejected
+- Supply make + model + modelYear or a prior `vehicleId`, never both. Keep the full NCAP model spelling, including slashes and internal spaces (`MX-5/ MIATA`), in both ratings and vehicle profiles
 - Frontal crash, side crash (barrier + pole), and rollover ratings, plus ESC/forward-collision/lane-departure ADAS availability
 - Per-record complaint, recall, and investigation counts are variant-scoped — not vehicle-level totals
 - NCAP coverage starts at 1990, most complete for 2011+ model years
@@ -96,19 +110,19 @@ All seven tools accept `year` for `modelYear`. `nhtsa_decode_vin` also accepts `
 - A call decodes up to 50 VINs and accepts up to 500; the rest come back in `deferredVins` to pass back as `vin`. `VIN,YYYY` gives one VIN its own model year; optional `modelYear` covers the others
 - A blank entry, a character other than a letter, digit, or `*`, or a VIN over 17 characters is rejected before decoding (`empty_vin_list`, `invalid_vin`)
 - Safety equipment includes VPIC's driver-assistance features (automatic emergency braking, lane keeping, blind spot warning, backup camera, adaptive cruise control, and others); `Optional` means the configuration offers the feature, not that this vehicle has it
-- Preserves sparse VPIC fields instead of filling missing data with placeholders; every result carries VPIC's own `errorCode`/`errorText` decode-quality signal, including the clean "0" case
+- Check `series`, `series2`, `bodyCabType` and `gvwr` when distinguishing variants. Read `errorCode`, `errorText` and `additionalErrorText` together, even with code `0`. Verify any `suggestedVin` (`!` marks an error) and `possibleValues` against the original VIN
 
 ---
 
 ### `nhtsa_search_investigations` <sub>tool</sub>
 
 - Investigation types: Preliminary Evaluations (PE), Engineering Analyses (EA), Defect Petitions (DP), Recall Queries (RQ), Audit Queries (AQ), and additional ODI codes (SQ, EQ, RP, and others). `investigationType` accepts a code or a type name matched whole, ignoring case (`Preliminary Evaluation`); an unrecognized value returns no rows with a `notice` listing the accepted codes and names
-- Free-text search across investigation IDs, subjects, and summaries, plus structured `make`, `model`, `modelYear`, and `component` filters — all ANDed. `make`, `model`, and `modelYear` must all match the same vehicle association; an investigation with no model year never matches a `modelYear`
+- `query` searches IDs, subjects and summaries even when summaries are hidden. Combine it with `component` and vehicle filters. Make and model match within names and must hold on the same vehicle association as `modelYear`
 - `status: "O"` means the first row for the investigation has no reported close date. Its current status is unknown. `status: "C"` means closed
 - Results are ordered newest-opened first. Rows list every linked `manufacturers` and `recallCampaigns` entry
-- Search rows omit `summary`; set `includeSummary: true` to include it, or fetch one record with `nhtsaId`, which always returns it
+- Search rows omit `summary` by default. Set `includeSummary: true` or look up one `nhtsaId` to read the full text when NHTSA supplies it
 - Inclusive `openDateRange` and `closeDateRange` bounds (`after`/`before`, calendar-valid `YYYY-MM-DD`) filter before counting and pagination; active bounds exclude records without the corresponding usable date
-- `nhtsaId` fetches one investigation by its exact ID, mutually exclusive with the other filters — the reverse of the recall link, closing the campaign-to-investigation round trip
+- Supply `nhtsaId` without search filters for `vehicles` grouped by make and model with their actual `years` (empty means unknown). Add `includeDocuments: true` for document links
 - Sourced from NHTSA’s ODI bulk file (`FLAT_INV.zip`), loaded on first use and refreshed on demand after 24 hours
 - Up to 50 investigations per page (default 20), offset pagination; a larger `limit` is lowered to 50 with a `notice`
 
@@ -130,9 +144,9 @@ Built on [`@cyanheads/mcp-ts-core`](https://github.com/cyanheads/mcp-ts-core): s
 
 NHTSA-specific:
 
-- Type-safe client wrapping four NHTSA JSON APIs with retry logic and sparse-field normalization, plus a streaming parser for NHTSA's investigation and recall bulk files
-- The investigation and recall indexes stay fresh for 24 hours. After that, searches, vehicle profiles and `dataset_models` return the last good data immediately while one refresh runs per index. A stale result names the source and last successful load time, even when nothing matches
-- Bulk loads run one at a time with a 120-second deadline including queueing, download and parsing. Both recall files count as one load. After a failure the index waits at least 60 seconds before retrying, longer if `Retry-After` requires it. Once a cold 30-second wait expires, later profiles or model lists report that load as pending immediately
+- Vehicle profiles and complaint searches share complete complaint lists cached for up to ten minutes per vehicle
+- The investigation, broad recall and completion report indexes refresh independently on demand after 24 hours. A stale result names the source and last successful local load time. Where NHTSA supplies valid modification times, `investigationsFileModifiedAt` accompanies investigation searches and profiles, and `recallFilesModifiedAt` (`pre2010`, `post2010`) accompanies broad recalls and `dataset_models`. Reporting can lag those times
+- Bulk loads run one at a time with a 120-second deadline per index. Failures delay retries for at least 60 seconds or the longer `Retry-After` interval. Profiles and model lists wait up to 30 seconds for a cold index, campaign lookups up to 20 seconds for completion reports. A notice or warning identifies missing data
 - Published `nhtsa-vehicle-safety-guide` skill (`skill://nhtsa-vehicle-safety-guide/SKILL.md`) with the identifier chains and gates for merging results across model names, make versus manufacturer, model year versus received date, and what an empty or Not Rated result proves
 - No API key required — all NHTSA APIs are public
 
@@ -220,7 +234,7 @@ MCP_TRANSPORT_TYPE=http MCP_HTTP_PORT=3010 bun run start:http
 
 ### Prerequisites
 
-- [Bun v1.4.4](https://bun.sh/) or higher (or Node.js >= 24.0.0)
+- [Bun v1.5.0](https://bun.sh/) or higher (or Node.js >= 24.0.0)
 
 ### Installation
 
@@ -261,7 +275,8 @@ No API keys required — all NHTSA APIs are public.
 | `MCP_HTTP_ENDPOINT_PATH` | HTTP endpoint path. | `/mcp` |
 | `MCP_AUTH_MODE` | Auth mode: `none`, `jwt`, or `oauth`. | `none` |
 | `MCP_SESSION_MODE` | HTTP session posture: `auto`, `stateful`, or `stateless`. The server declares `stateless` in code — it keeps no per-session state — and this variable overrides that. | `stateless` |
-| `NHTSA_CLAMP_LIMITS` | Lower an over-maximum `limit` to its maximum, and decode the first 50 VINs of a larger `nhtsa_decode_vin` batch with the rest returned in `deferredVins`, disclosing either in a `notice`. `false` rejects the request instead (`limit_too_large`, `batch_too_large`). An invalid value fails startup. | `true` |
+| `NHTSA_CLAMP_LIMITS` | Lower oversized page requests to the maximum and defer VINs beyond the first 50 with a notice. Set to `false` to reject instead (`limit_too_large`, `batch_too_large`). | `true` |
+| `NHTSA_VEHICLE_PAGING` | Accept `limit` and `offset` on vehicle recall lookups. Set to `false` to reject either with `mode_conflict`. Broad searches still page and campaign lookups always reject paging. Invalid values for either NHTSA flag fail startup. | `true` |
 | `MCP_LOG_LEVEL` | Log level (RFC 5424). | `info` |
 | `LOG_TOOL_FAILURE_PAYLOADS` | Log each failed tool call's arguments and result, redacted by key name and capped at `LOG_TOOL_FAILURE_PAYLOAD_MAX_BYTES` (default `16384`). A secret inside a free-form value is not redacted. | `false` |
 | `OTEL_ENABLED` | Enable [OpenTelemetry instrumentation](https://github.com/cyanheads/mcp-ts-core/tree/main/docs/telemetry) (spans, metrics, completion logs). | `false` |
@@ -313,10 +328,10 @@ The Dockerfile defaults to HTTP transport and logs to `/var/log/nhtsa-vehicle-sa
 | Directory | Purpose |
 |:----------|:--------|
 | `src/index.ts` | `createApp()` entry point — registers tools and inits the NHTSA service. |
-| `src/config/` | Server configuration parsed from the environment (`NHTSA_CLAMP_LIMITS`). |
+| `src/config/` | Server configuration for page limits, VIN batches and vehicle recall paging. |
 | `src/mcp-server/tools/definitions/` | Tool definitions (`*.tool.ts`). |
 | `src/mcp-server/tools/request-cap.ts` | Page-size and VIN-batch caps shared by the tools. |
-| `src/services/nhtsa/` | NHTSA API client, bulk-file loader, investigation and recall indexes, and field normalization. |
+| `src/services/nhtsa/` | NHTSA clients, complaint cache, bulk indexes, document matching and normalization. |
 | `skills/` | Published `nhtsa-vehicle-safety-guide` skill, served over MCP and shipped in the npm package and Docker image. |
 | `tests/` | Unit and integration tests mirroring `src/`. |
 
@@ -334,6 +349,8 @@ See [`CLAUDE.md`](./CLAUDE.md) for development guidelines and architectural rule
 All data comes from NHTSA's public APIs and bulk files:
 
 - **Recalls API** — `api.nhtsa.gov/recalls`
+- **Manufacturer communications and safety documents** — `api.nhtsa.gov/vehicles/byYmmt` and `api.nhtsa.gov/safetyIssues/byNhtsaId`
+- **Completion reports** — `static.nhtsa.gov/odi/ffdd/rcl/FLAT_RCL_Qrtly_Rpts.zip` and `FLAT_RCL_Annual_Rpts.zip`
 - **Complaints API** — `api.nhtsa.gov/complaints`; `dataset_models` also reads its model-name list at `api.nhtsa.gov/products/vehicle/models`
 - **Safety Ratings API** — `api.nhtsa.gov/SafetyRatings`
 - **Investigations bulk file** — `static.nhtsa.gov/odi/ffdd/inv/FLAT_INV.zip`, used by `nhtsa_search_investigations` and `nhtsa_get_vehicle_safety`

@@ -2,8 +2,8 @@
 
 **Server:** nhtsa-vehicle-safety-mcp-server
 **Version:** 0.12.1
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
-**Engines:** Bun ≥1.4.4, Node ≥24.0.0
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.29`
+**Engines:** Bun ≥1.5.0, Node ≥24.0.0
 **MCP SDK:** `@modelcontextprotocol/server` 2.6.0
 **Zod:** 4.6.7
 
@@ -47,57 +47,23 @@ Tailor suggestions to what's actually missing or stale — don't recite the full
 ### Tool
 
 ```ts
-import { tool, z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-
-export const nhtsaSearchRecalls = tool('nhtsa_search_recalls', {
-  description: 'Search recall campaigns by vehicle or campaign number.',
-  annotations: { readOnlyHint: true },
-  input: z.object({
-    make: z.string().describe('Vehicle manufacturer (e.g., "Toyota")'),
-    model: z.string().describe('Vehicle model (e.g., "Camry")'),
-    modelYear: z.number().describe('Model year (e.g., 2020)'),
-  }),
-  output: z.object({
-    recalls: z.array(z.object({
-      campaignNumber: z.string().describe('NHTSA campaign number'),
-      component: z.string().describe('Affected component'),
-      summary: z.string().describe('Recall summary'),
-    })).describe('Matching recalls'),
-  }),
-  errors: [
-    {
-      reason: 'no_match',
-      code: JsonRpcErrorCode.NotFound,
-      when: 'No recall matches the supplied vehicle.',
-      recovery: 'Verify make/model/modelYear with nhtsa_lookup_vehicles and retry.',
-    },
-  ],
-
-  async handler(input, ctx) {
-    const recalls = await getNhtsaService().getRecallsByVehicle(input);
-    ctx.log.info('Recalls fetched', { ...input, count: recalls.length });
-    if (recalls.length === 0) {
-      throw ctx.fail('no_match', 'No recalls found.');
-    }
-    return { recalls };
-  },
-
-  format: (result) => [{
-    type: 'text',
-    text: result.recalls
-      .map(r => `**${r.campaignNumber}** — ${r.component}\n${r.summary}`)
-      .join('\n\n'),
-  }],
-});
+// From src/mcp-server/tools/definitions/search-bulletins.tool.ts
+if (!make || !model || modelYear === undefined)
+  throw ctx.fail('missing_vehicle', 'Vehicle search needs a full vehicle description.');
+const cap = resolveLimit(ctx, PAGE, input.limit);
+if (cap.kind === 'rejected') throw ctx.fail('limit_too_large', limitTooLargeMessage(cap));
+const limit = cap.applied;
+const offset = input.offset ?? 0;
 ```
+
+Follow [search-bulletins.tool.ts](src/mcp-server/tools/definitions/search-bulletins.tool.ts) for mode checks, local filtering before pagination, and `ctx.enrich` notices. Preserve a successful empty list. An unavailable document list stays absent with a notice, distinct from `documents: []`.
 
 ### Session posture and shutdown
 
 ```ts
 await createApp({
   sessionMode: 'stateless',          // or { default: 'stateful', require: 'stateful' }
-  setup() { initNhtsaService(); },
+  setup() { getServerConfig(); initNhtsaService(); },
 });
 ```
 
@@ -173,12 +139,20 @@ Baseline codes (`InternalError`, `ServiceUnavailable`, `Timeout`, `ValidationErr
 src/
   index.ts                              # createApp() entry point
   config/
-    server-config.ts                    # Server env config (NHTSA_CLAMP_LIMITS)
+    server-config.ts                    # NHTSA_CLAMP_LIMITS and NHTSA_VEHICLE_PAGING
   services/
     nhtsa/
       nhtsa-service.ts                  # NHTSA API client (init/accessor pattern)
       flat-file.ts                      # Bulk-file loader: streaming ZIP parse, one-at-a-time load slot, TTL cache
+      bulk-metadata.ts                  # Source modification times for recall and investigation archives
+      bulletins.ts                      # Manufacturer communication summaries and detail
+      safety-documents.ts               # Safety issue responses and document lists
+      complaint-cache.ts                # Shared, unfiltered complaint lists by vehicle
+      complaint-summary.ts              # Report and component totals before pagination
       recall-index.ts                   # Recall flat-file index behind broad recall searches
+      recall-completion.ts              # Latest submitted report per full campaign number
+      recall-text.ts                    # Plain text for recall links and superscripts
+      search-text.ts                    # Request spelling, local matching and quoted terms
       investigation-match.ts            # Vehicle-association matcher and type/status names shared by the investigation tools
       date-range.ts                     # Shared date-range contract
       format.ts                         # Shared formatting helpers
@@ -281,7 +255,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run format` | Auto-fix formatting (safe fixes only) |
 | `bun run format:unsafe` | Also apply Biome's unsafe autofixes — review the diff; they can change behavior |
 | `bun run lint:mcp` | Run the MCP definition linter standalone (rule catalog: `api-linter` skill) |
-| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree (run by devcheck) |
+| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree, one `@opentelemetry/api` version for the framework and the OTel SDK (run by devcheck) |
 | `bun run list-skills` | Print skill index from project `framework-skills/` |
 | `bun run bundle` | Build, pack, and clean a `.mcpb` for one-click Claude Desktop install |
 | `bun run release:github` | Create GitHub Release from the current annotated tag — attach `.mcpb` bundle and set release notes from tag |
@@ -342,6 +316,8 @@ bun publish --access public
 
 docker buildx build --platform linux/amd64,linux/arm64 \
   --build-arg APP_VERSION=<version> \
+  --build-arg BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+  --build-arg VCS_REF="$(git rev-parse HEAD)" \
   -t ghcr.io/cyanheads/nhtsa-vehicle-safety-mcp-server:<version> \
   -t ghcr.io/cyanheads/nhtsa-vehicle-safety-mcp-server:latest \
   --push .
@@ -367,7 +343,7 @@ import { getNhtsaService } from '@/services/nhtsa/nhtsa-service.js';
 ## Checklist
 
 - [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`; no `.transform()` in `output`, though one in `input` lists as its input type)
-- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). When regex/length constraints matter, use `z.union([z.literal(''), z.string().regex(...).describe(...)])` — literal variants are exempt from `describe-on-fields`.
+- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). Regex/length constraints: declare them plainly on a `readOnlyHint: true` tool, where the framework reads a refused `''` as unset; on a tool that writes, wrap the field in the `blankAsUnset` helper from `add-tool`.
 - [ ] JSDoc `@fileoverview` + `@module` on every file
 - [ ] `ctx.log` for logging, `ctx.state` for storage
 - [ ] Handlers throw on failure — error factories or plain `Error`, no try/catch
@@ -375,7 +351,7 @@ import { getNhtsaService } from '@/services/nhtsa/nhtsa-service.js';
 - [ ] NHTSA wrapping: raw/domain/output schemas reviewed against real upstream sparsity/nullability before finalizing required vs optional fields
 - [ ] NHTSA wrapping: normalization and `format()` preserve uncertainty; do not fabricate facts from missing upstream data
 - [ ] NHTSA wrapping: tests include at least one sparse payload case with omitted upstream fields
-- [ ] Registered in `createApp()` tools array (directly or via barrel export)
+- [ ] Import the tool directly from its definition in `src/index.ts` and register it in the `createApp()` tools array
 - [ ] Tests use `createMockContext()` from `@cyanheads/mcp-ts-core/testing`
 - [ ] `.codex-plugin/plugin.json` populated — `name`, `version`, `description`, `repository`, `license` from `package.json`; `interface.displayName` = the unscoped repo name (never the npm scope — `lint:packaging` enforces this); `interface.shortDescription` from `package.json` description
 - [ ] `.codex-plugin/mcp.json` updated — server name key is the unscoped repo name; every user-supplied variable is listed in `env_vars` so Codex forwards it from the user's environment. Never write `"KEY": ""` into `env` — an empty value replaces the user's exported key and is read as unset

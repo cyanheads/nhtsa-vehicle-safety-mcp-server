@@ -1,7 +1,7 @@
 cff-version: 1.2.0
 message: "If you use this software, please cite it as below."
 title: nhtsa-vehicle-safety-mcp-server
-abstract: "Model Context Protocol (MCP) server for NHTSA vehicle safety data, providing recall campaigns, consumer complaints, NCAP crash test ratings, defect investigations (PE, EA, DP, RQ), VIN decoding (single and batch), and VPIC reference lookups for makes, models, and manufacturers."
+abstract: "Model Context Protocol (MCP) server for NHTSA vehicle safety data, providing recall campaigns, manufacturer service bulletins, consumer complaints, NCAP crash test ratings, defect investigations (PE, EA, DP, RQ), VIN decoding (single and batch), and VPIC reference lookups for makes, models, and manufacturers."
 type: software
 authors:
   - family-names: Hand
