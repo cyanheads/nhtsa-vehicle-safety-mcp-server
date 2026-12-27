@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.13.0](changelog/0.13.x/0.13.0.md) — 2026-12-27
+
+Search manufacturer service bulletins by vehicle, check recall repair counts and filter owner complaints by narrative or outcome.
+
 ## [0.12.1](changelog/0.12.x/0.12.1.md) — 2026-12-21
 
 Complaint searches can filter by filing date. Recall and investigation searches keep the last good data available during refresh.
