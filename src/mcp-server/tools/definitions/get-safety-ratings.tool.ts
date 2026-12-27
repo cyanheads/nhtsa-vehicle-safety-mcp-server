@@ -13,6 +13,7 @@ import {
   renderNotice,
 } from '@/services/nhtsa/format.js';
 import { getNhtsaService } from '@/services/nhtsa/nhtsa-service.js';
+import { requestText } from '@/services/nhtsa/search-text.js';
 import type { SafetyRating } from '@/services/nhtsa/types.js';
 
 function formatCount(count: number | undefined): string {
@@ -34,7 +35,9 @@ export const getSafetyRatings = tool('nhtsa_get_safety_ratings', {
     model: z
       .string()
       .optional()
-      .describe('Vehicle model. Required with make and modelYear when vehicleId is omitted.'),
+      .describe(
+        'Vehicle model as listed by NCAP, including any slash. Required with make and modelYear when vehicleId is omitted.',
+      ),
     modelYear: z
       .number()
       .int()
@@ -158,8 +161,8 @@ export const getSafetyRatings = tool('nhtsa_get_safety_ratings', {
     const svc = getNhtsaService();
     input = {
       ...input,
-      make: input.make?.trim() || undefined,
-      model: input.model?.trim() || undefined,
+      make: requestText(input.make ?? '') || undefined,
+      model: requestText(input.model ?? '') || undefined,
     };
     if (input.vehicleId != null && (input.make || input.model || input.modelYear != null)) {
       throw ctx.fail('mode_conflict', 'Use vehicleId alone, or make + model + modelYear.');

@@ -50,6 +50,22 @@ interface MatchCase {
 }
 
 describe('matchedModels', () => {
+  it('folds separators only for whole makes and typography for local model comparisons', () => {
+    const record = investigation([
+      { make: 'MERCEDES BENZ', model: 'A‑CLASS', year: 2020 },
+      { make: 'MERCEDES-BENZ', model: 'C-CLASS', year: 2021 },
+      { make: 'MAXI-COSI', model: 'PRIA' },
+    ]);
+    expect(matchedModels(record, { make: 'Mercedes-Benz', model: 'A-Class' })).toEqual(['A‑CLASS']);
+    expect(matchedModels(record, { make: 'mercedesbenz', modelYear: 2021 })).toEqual(['C-CLASS']);
+    expect(
+      matchedModels(record, { make: 'mercedes benz', model: 'A-Class', modelYear: 2021 }),
+    ).toBeUndefined();
+    expect(matchedModels(record, { make: 'IC' })).toBeUndefined();
+    expect(matchedModels(record, { make: 'MAXI' })).toEqual(['PRIA']);
+    expect(matchedModels(record, { model: 'AClass' })).toBeUndefined();
+  });
+
   it.each<MatchCase>([
     // A model matches within the name, so a series query also reaches its sibling models.
     {

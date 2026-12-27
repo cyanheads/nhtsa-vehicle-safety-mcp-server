@@ -2,7 +2,7 @@
   "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
   "name": "nhtsa-vehicle-safety-mcp-server",
   "version": "0.12.1",
-  "description": "Decode VINs, search recalls, complaints, crash ratings, and investigations via MCP. STDIO or Streamable HTTP.",
+  "description": "Decode VINs and search recalls, bulletins, complaints, crash ratings and investigations via MCP. STDIO or Streamable HTTP.",
   "author": {
     "name": "cyanheads",
     "email": "casey@caseyjhand.com",
@@ -13,6 +13,12 @@
   "license": "Apache-2.0",
   "keywords": ["mcp", "mcp-server", "model-context-protocol", "nhtsa", "vehicle-safety", "recalls", "vin-decoder", "crash-ratings", "ncap", "stdio", "streamable-http", "typescript"],
   "userConfig": {
+    "NHTSA_VEHICLE_PAGING": {
+      "type": "string",
+      "title": "Page vehicle recalls",
+      "description": "Allow limit and offset on vehicle recall lookups. Set false to reject paging in that mode.",
+      "default": "true"
+    },
     "NHTSA_CLAMP_LIMITS": {
       "type": "string",
       "title": "Clamp over-cap requests",
@@ -26,7 +32,8 @@
       "args": ["-y", "@cyanheads/nhtsa-vehicle-safety-mcp-server"],
       "env": {
         "MCP_TRANSPORT_TYPE": "stdio",
-        "NHTSA_CLAMP_LIMITS": "${user_config.NHTSA_CLAMP_LIMITS}"
+        "NHTSA_CLAMP_LIMITS": "${user_config.NHTSA_CLAMP_LIMITS}",
+        "NHTSA_VEHICLE_PAGING": "${user_config.NHTSA_VEHICLE_PAGING}"
       }
     }
   }

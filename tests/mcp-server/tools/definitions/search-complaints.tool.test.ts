@@ -3,7 +3,7 @@
  * @module tests/mcp-server/tools/definitions/search-complaints.tool
  */
 
-import { z } from '@cyanheads/mcp-ts-core';
+import { type AnyToolDefinition, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -176,6 +176,10 @@ describe('searchComplaints', () => {
 
   it('format states present-false and zero severity fields instead of dropping them', () => {
     const output = {
+      crashCount: 0,
+      fireCount: 0,
+      injuryCount: 0,
+      deathCount: 0,
       totalCount: 1,
       returned: 1,
       offset: 0,
@@ -204,6 +208,10 @@ describe('searchComplaints', () => {
 
   it('format lists only the severity fields NHTSA reported', () => {
     const output = {
+      crashCount: 1,
+      fireCount: 0,
+      injuryCount: 0,
+      deathCount: 0,
       totalCount: 1,
       returned: 1,
       offset: 0,
@@ -227,6 +235,10 @@ describe('searchComplaints', () => {
 
   it('format discloses an incident date the record contradicts', () => {
     const output = searchComplaints.output.parse({
+      crashCount: 0,
+      fireCount: 0,
+      injuryCount: 0,
+      deathCount: 0,
       totalCount: 1,
       returned: 1,
       offset: 0,
@@ -252,6 +264,10 @@ describe('searchComplaints', () => {
 
   it('format names the filing date as what a future-dated incident contradicts', () => {
     const output = searchComplaints.output.parse({
+      crashCount: 0,
+      fireCount: 0,
+      injuryCount: 0,
+      deathCount: 0,
       totalCount: 1,
       returned: 1,
       offset: 0,
@@ -362,6 +378,10 @@ describe('searchComplaints', () => {
   it('format retains out-of-range page facts and leaves recovery to enrichment', () => {
     const text = firstText(
       searchComplaints.format!({
+        crashCount: 0,
+        fireCount: 0,
+        injuryCount: 0,
+        deathCount: 0,
         totalCount: 264,
         returned: 0,
         offset: 9000,
@@ -387,6 +407,10 @@ describe('searchComplaints', () => {
 
   it('format renders breakdown and complaints', () => {
     const output = {
+      crashCount: 1,
+      fireCount: 0,
+      injuryCount: 1,
+      deathCount: 0,
       totalCount: 2,
       returned: 1,
       offset: 0,
@@ -554,6 +578,158 @@ describe('searchComplaints — component names containing ", " (#46)', () => {
 });
 
 const CAMRY = { make: 'Toyota', model: 'Camry', modelYear: 2020 } as const;
+
+describe('searchComplaints — narratives and outcomes', () => {
+  const rows = [
+    {
+      odiNumber: 1,
+      components: 'ENGINE,AIR BAGS',
+      summary: 'Rod bearing worn',
+      crash: true,
+      fire: true,
+      numberOfInjuries: 3,
+      dateComplaintFiled: '2021-01-01',
+    },
+    {
+      odiNumber: 2,
+      components: 'ENGINE',
+      summary: 'Bearing on a rod',
+      numberOfDeaths: 2,
+      dateComplaintFiled: '2021-02-01',
+    },
+    { odiNumber: 3, components: 'ENGINE', summary: 'rod bearing', crash: true },
+    { odiNumber: 4, components: 'ENGINE', summary: 'bearing', fire: true },
+    { odiNumber: 5, components: 'BRAKES', summary: 'rod bearing', fire: true },
+    {
+      odiNumber: 6,
+      components: 'ENGINE',
+      summary: 'rod bearing',
+      fire: false,
+      numberOfInjuries: 0,
+    },
+    { odiNumber: 7, components: 'ROD BEARING' },
+  ];
+  beforeEach(() => {
+    mockService.getComplaintsByVehicle.mockResolvedValue(rows);
+  });
+
+  it.each([0, 1, 2])('counts all matching reports once at offset %i', async (offset) => {
+    const result = await runToolContract(searchComplaints, {
+      ...CAMRY,
+      query: ' Bearing rod ',
+      severity: ['death', 'fire', 'crash', 'fire'],
+      component: 'eng',
+      dateRange: { after: '2021-01-01' },
+      limit: 1,
+      offset,
+    });
+    const echo =
+      'Toyota Camry 2020 component=eng query=Bearing rod severity=death,fire,crash dateRange(after=2021-01-01)';
+    expect(result.structuredContent).toMatchObject({
+      totalCount: 2,
+      crashCount: 1,
+      fireCount: 1,
+      injuryCount: 3,
+      deathCount: 2,
+      componentBreakdown: [
+        { component: 'ENGINE', count: 2 },
+        { component: 'AIR BAGS', count: 1 },
+      ],
+      complaints: offset === 2 ? [] : [{ odiNumber: 2 - offset }],
+      effectiveQuery: echo,
+      notice: expect.stringContaining('Excluded 1 complaint'),
+    });
+    const text = readerText(result.content);
+    expect(text).toContain('2 complaint(s) (1 crash, 1 fire, 3 injuries, 2 deaths)');
+    expect(text).toContain(echo);
+    expect(text).toContain('Excluded 1 complaint');
+    if (offset === 2) expect(text).toContain('try a smaller offset');
+  });
+
+  it.each([
+    [{ query: '“rod bearing”' }, 4],
+    [{ query: 'rod "bearing' }, 5],
+    [{ query: ' ', severity: [] }, 7],
+    [{ severity: ['crash'] }, 2],
+    [{ severity: ['fire'] }, 3],
+    [{ severity: ['injury'] }, 1],
+    [{ severity: ['death'] }, 1],
+    [{ severity: ['injury', 'fire', 'injury'] }, 3],
+  ] satisfies [Partial<z.input<typeof searchComplaints.input>>, number][])(
+    'matches %j before paging',
+    async (filter, count) => {
+      const result = await runToolContract(searchComplaints, { ...CAMRY, ...filter });
+      expect(result.structuredContent).toMatchObject({ totalCount: count });
+      expect(readerText(result.content)).toContain(`${count} complaint(s)`);
+    },
+  );
+
+  it('normalizes request and comparison typography without rewriting the source', async () => {
+    mockService.getComplaintsByVehicle.mockResolvedValue([
+      { components: 'AIR‑BAGS', summary: 'Owner’s manual', fire: true },
+    ]);
+    const result = await runToolContract(searchComplaints, {
+      ...CAMRY,
+      model: 'F‑150',
+      component: 'AIR-BAGS',
+      query: "owner's",
+    });
+    expect(result.structuredContent).toMatchObject({
+      effectiveQuery: "Toyota F-150 2020 component=AIR-BAGS query=owner's",
+      complaints: [{ components: 'AIR‑BAGS', summary: 'Owner’s manual' }],
+    });
+    expect(readerText(result.content)).toContain('Owner’s manual');
+  });
+
+  it.each([
+    [{ query: '“”' }, 'Supply words'],
+    [{ query: 'no match' }, 'fewer terms'],
+    [{ severity: ['death'], component: 'BRAKES' }, 'severity'],
+    [{ query: 'rod', severity: ['death'], component: 'BRAKES' }, 'component'],
+  ] satisfies [Partial<z.input<typeof searchComplaints.input>>, string][])(
+    'explains no matches for %j with zeros and clamp',
+    async (filter, guidance) => {
+      const result = await runToolContract(searchComplaints, { ...CAMRY, ...filter, limit: 51 });
+      expect(result.structuredContent).toMatchObject({
+        totalCount: 0,
+        crashCount: 0,
+        fireCount: 0,
+        injuryCount: 0,
+        deathCount: 0,
+        notice: expect.stringContaining(guidance),
+      });
+      const text = readerText(result.content);
+      expect(text).toContain('0 complaint(s) (0 crashes, 0 fires, 0 injuries, 0 deaths)');
+      expect(text).toContain(guidance);
+      expect(text).toContain('limit 51 exceeds');
+      expect(text).not.toContain('dataset_models');
+    },
+  );
+
+  it('keeps vehicle spelling guidance with both filters', async () => {
+    mockService.getComplaintsByVehicle.mockResolvedValue([]);
+    const result = await runToolContract(searchComplaints, {
+      ...CAMRY,
+      query: 'stall',
+      severity: ['fire'],
+    });
+    expect(result.structuredContent).toMatchObject({ notice: NO_COMPLAINTS_NOTICE });
+    expect(readerText(result.content)).toContain(NO_COMPLAINTS_NOTICE);
+  });
+
+  it('rejects invalid outcomes before fetching', async () => {
+    const result = await runToolContract<AnyToolDefinition>(searchComplaints, {
+      ...CAMRY,
+      severity: ['fatal'],
+    });
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason: 'invalid_arguments' } },
+    });
+    expect(readerText(result.content)).toContain('severity');
+    expect(mockService.getComplaintsByVehicle).not.toHaveBeenCalled();
+  });
+});
 
 describe('searchComplaints — filing dates (#69)', () => {
   const rows = [
@@ -840,7 +1016,7 @@ describe('searchComplaints — upstream text renders as itself (#59)', () => {
     });
     expect(readerText([result.content[0]!])).toBe(
       [
-        '2 complaint(s)',
+        '2 complaint(s) (0 crashes, 0 fires, 0 injuries, 0 deaths)',
         'Component Breakdown',
         `${componentB}: 2 complaints (0 crashes, 0 fires, 0 injuries, 0 deaths)`,
         `${componentA}: 1 complaint (0 crashes, 0 fires, 0 injuries, 0 deaths)`,

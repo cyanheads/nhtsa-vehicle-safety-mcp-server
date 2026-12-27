@@ -6,6 +6,8 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
+import { investigationsFileModifiedAt } from '@/services/nhtsa/bulk-metadata.js';
+import { complaintSummarySchema, summarizeComplaints } from '@/services/nhtsa/complaint-summary.js';
 import type { BoundedLoad } from '@/services/nhtsa/flat-file.js';
 import {
   formatInvestigationDates,
@@ -24,13 +26,8 @@ import {
   matchedModels,
 } from '@/services/nhtsa/investigation-match.js';
 import { getNhtsaService } from '@/services/nhtsa/nhtsa-service.js';
-import type {
-  Complaint,
-  Investigation,
-  SafetyRating,
-  SafetyRatingVariant,
-} from '@/services/nhtsa/types.js';
-import { buildComponentBreakdown } from '@/services/nhtsa/types.js';
+import { requestText } from '@/services/nhtsa/search-text.js';
+import type { Investigation, SafetyRating, SafetyRatingVariant } from '@/services/nhtsa/types.js';
 
 const safetyRatingSchema = z
   .object({
@@ -90,6 +87,7 @@ const safetyRatingSchema = z
   })
   .describe('Safety ratings for a single vehicle variant');
 
+const recallTextField = z.enum(['summary', 'remedy', 'notes']);
 const recallSchema = z
   .object({
     campaignNumber: z.string().describe('NHTSA campaign number'),
@@ -98,7 +96,7 @@ const recallSchema = z
     summary: z
       .string()
       .optional()
-      .describe('Recall summary. Omitted for older campaigns whose record leaves it blank.'),
+      .describe('Recall summary when available and includeSummary is true.'),
     consequence: z
       .string()
       .optional()
@@ -106,13 +104,17 @@ const recallSchema = z
     remedy: z
       .string()
       .optional()
-      .describe('Corrective action. Omitted for older campaigns whose record leaves it blank.'),
+      .describe('Corrective action when available and includeSummary is true.'),
     notes: z
       .string()
       .optional()
       .describe(
-        "NHTSA's recall notes as published: the defect description for many campaigns received before 2000, and NHTSA's hotline sentence on most received since 2010. Omitted when NHTSA sends none.",
+        "NHTSA's recall notes as published: the defect description for many campaigns received before 2000, and NHTSA's hotline sentence on most received since 2010. Omitted when NHTSA sends none or when includeSummary is false and the campaign has a summary.",
       ),
+    omittedText: z
+      .array(recallTextField)
+      .optional()
+      .describe('Fields NHTSA supplied that includeSummary: false left out of this campaign.'),
     reportReceivedDate: z.string().describe('Date recall was reported'),
     parkIt: z.boolean().optional().describe('Do-not-drive advisory when provided by NHTSA'),
     parkOutSide: z.boolean().optional().describe('Park-outside advisory when provided by NHTSA'),
@@ -123,33 +125,13 @@ const recallSchema = z
   })
   .describe('A single recall campaign');
 
-const componentBreakdownSchema = z
-  .object({
-    component: z.string().describe('Component name'),
-    count: z.number().describe('Number of complaints'),
-    crashCount: z.number().describe('Complaints involving crashes'),
-    fireCount: z.number().describe('Complaints involving fires'),
-    injuryCount: z.number().describe('Total injuries reported'),
-    deathCount: z.number().describe('Total deaths reported'),
-  })
-  .describe('Complaint counts for a single component');
-
-const complaintSummarySchema = z.object({
-  totalCount: z.number().describe('Total complaints filed'),
-  componentBreakdown: z.array(componentBreakdownSchema).describe('Complaints grouped by component'),
-  crashCount: z.number().describe('Total complaints involving crashes'),
-  fireCount: z.number().describe('Total complaints involving fires'),
-  injuryCount: z.number().describe('Total injuries across all complaints'),
-  deathCount: z.number().describe('Total deaths across all complaints'),
-});
-
 const investigationSchema = z
   .object({
     nhtsaId: z
       .string()
       .optional()
       .describe(
-        'NHTSA investigation ID. Pass it to nhtsa_search_investigations as nhtsaId for the full summary.',
+        'NHTSA investigation ID. Pass it to nhtsa_search_investigations as nhtsaId for the full summary when available.',
       ),
     investigationType: z
       .string()
@@ -256,20 +238,6 @@ function omitUndefined<T extends Record<string, unknown>>(value: T): DefinedOpti
   ) as DefinedOptionalFields<T>;
 }
 
-function summarizeComplaints(complaints: Complaint[]): ComplaintSummary {
-  return {
-    totalCount: complaints.length,
-    componentBreakdown: buildComponentBreakdown(complaints),
-    crashCount: complaints.filter((complaint) => complaint.crash).length,
-    fireCount: complaints.filter((complaint) => complaint.fire).length,
-    injuryCount: complaints.reduce(
-      (total, complaint) => total + (complaint.numberOfInjuries ?? 0),
-      0,
-    ),
-    deathCount: complaints.reduce((total, complaint) => total + (complaint.numberOfDeaths ?? 0), 0),
-  };
-}
-
 function mapSafetyRatings(ratings: SafetyRating[]): SafetyRatingsResult {
   return ratings.map((rating) => ({
     vehicleId: rating.vehicleId,
@@ -366,6 +334,20 @@ function formatSafetyRatingsSection(result: VehicleSafetyOutput): string[] {
   return lines;
 }
 
+/** Preserve the defect text when notes are the only description. */
+function compactRecall({ summary, notes, remedy, ...row }: z.infer<typeof recallSchema>) {
+  const omittedText: z.infer<typeof recallTextField>[] = [];
+  const hasSummary = Boolean(summary?.trim());
+  if (hasSummary) omittedText.push('summary');
+  if (remedy?.trim()) omittedText.push('remedy');
+  if (notes && hasSummary) omittedText.push('notes');
+  return {
+    ...row,
+    ...(!hasSummary && notes && { notes }),
+    ...(omittedText.length && { omittedText }),
+  };
+}
+
 function formatRecallsSection(result: VehicleSafetyOutput): string[] {
   const lines: string[] = [];
   const recalls = result.recalls ?? [];
@@ -393,10 +375,13 @@ function formatRecallsSection(result: VehicleSafetyOutput): string[] {
       `**${escapeMarkdownInline(recall.campaignNumber)}** — ${escapeMarkdownInline(recall.component)}${alert}`,
     );
     lines.push(`*Manufacturer:* ${escapeMarkdownInline(recall.manufacturer)}`);
-    lines.push(recall.summary ? escapeMarkdownInline(recall.summary) : 'Summary: Not available');
+    if (recall.omittedText) lines.push(`*Omitted:* ${recall.omittedText.join(', ')}`);
+    if (recall.summary || !recall.omittedText?.includes('summary'))
+      lines.push(recall.summary ? escapeMarkdownInline(recall.summary) : 'Summary: Not available');
     if (recall.notes) lines.push(`*Notes:* ${escapeMarkdownInline(recall.notes)}`);
     lines.push(`*Consequence:* ${formatText(recall.consequence)}`);
-    lines.push(`*Remedy:* ${formatText(recall.remedy)}`);
+    if (recall.remedy || !recall.omittedText?.includes('remedy'))
+      lines.push(`*Remedy:* ${formatText(recall.remedy)}`);
     lines.push(`*Date:* ${escapeMarkdownInline(recall.reportReceivedDate)}`);
     lines.push(`*Advisories:* ${formatRecallAdvisories(recall)}\n`);
   }
@@ -458,7 +443,7 @@ function formatInvestigationsSection(result: VehicleSafetyOutput): string[] {
   }
 
   lines.push(
-    'Rows leave out summaries: read one with nhtsa_search_investigations, passing its nhtsaId.\n',
+    'Rows leave out summaries. To read any that NHTSA supplies, pass the nhtsaId to nhtsa_search_investigations.\n',
   );
   for (const i of investigations) {
     lines.push(...formatInvestigationHeading(i));
@@ -534,7 +519,7 @@ function modelNameNotice(counts: Record<VehicleSafetySection, number | undefined
 
 export const getVehicleSafety = tool('nhtsa_get_vehicle_safety', {
   description:
-    'Get a comprehensive safety profile for a vehicle. Combines NCAP crash test ratings, recalls, a complaint summary, and the defect investigations covering the vehicle into a single response. Use as the default when asked about vehicle safety, reliability, or purchase decisions. Investigation rows omit summaries: read one with nhtsa_search_investigations by nhtsaId.',
+    'Get a comprehensive safety profile for a vehicle. Combines NCAP crash test ratings, recalls, a complaint summary, and the defect investigations covering the vehicle into a single response. Use as the default when asked about vehicle safety, reliability, or purchase decisions. Set includeSummary to false for compact recalls with consequences and advisories. Complaint data may be cached for up to ten minutes. Investigation rows omit summaries. Read available summaries with nhtsa_search_investigations by nhtsaId.',
   annotations: { readOnlyHint: true },
   inputAliases: { year: 'modelYear' },
   input: z.object({
@@ -549,22 +534,34 @@ export const getVehicleSafety = tool('nhtsa_get_vehicle_safety', {
       .min(1)
       .describe('Nonblank vehicle model (e.g., "Camry", "F-150"). Case-insensitive.'),
     modelYear: z.number().int().describe('Model year, a whole number (e.g., 2020).'),
+    includeSummary: z
+      .boolean()
+      .optional()
+      .describe(
+        'Include full recall text (default true). False omits summaries and remedies, keeping notes only when the campaign has no summary.',
+      ),
   }),
   output: vehicleSafetyOutputSchema,
   enrichment: {
+    investigationsFileModifiedAt,
     effectiveQuery: z.string().describe('The vehicle queried, as "make model modelYear".'),
     notice: z
       .string()
       .optional()
       .describe(
-        'Includes the last successful load time when investigation data is stale. Also gives guidance when no section matched the vehicle, or when recalls or complaints matched nothing while another section had records. NHTSA can file one vehicle under different model names in each dataset, so the notice names the lookup that lists them and the tag marking the names each dataset uses. Empty NCAP ratings or investigations alone never trigger model-name guidance.',
+        'Includes the last successful load time when investigation data is stale and retrieval guidance for omitted recall text. Also gives guidance when no section matched the vehicle, or when recalls or complaints matched nothing while another section had records. NHTSA can file one vehicle under different model names in each dataset, so the notice names the lookup that lists them and the tag marking the names each dataset uses. Empty NCAP ratings or investigations alone never trigger model-name guidance.',
       ),
   },
-  enrichmentTrailer: { notice: { render: renderNotice } },
+  enrichmentTrailer: {
+    notice: { render: renderNotice },
+    investigationsFileModifiedAt: { label: 'Investigation file modified' },
+  },
 
   async handler(input, ctx) {
     const svc = getNhtsaService();
-    const { make, model, modelYear } = input;
+    const make = requestText(input.make);
+    const model = requestText(input.model);
+    const { modelYear } = input;
     const requestContext = { make, model, modelYear };
 
     const warnings: string[] = [];
@@ -610,7 +607,8 @@ export const getVehicleSafety = tool('nhtsa_get_vehicle_safety', {
     ]);
 
     const safetyRatings = await resolveSafetyRatings(svc, variants, ctx, warnings, sectionStatus);
-    const recallResults = sectionStatus.recalls === 'available' && recalls ? recalls : undefined;
+    const recallResults =
+      input.includeSummary === false ? recalls?.map(compactRecall) : (recalls ?? undefined);
     const complaintSummary =
       sectionStatus.complaints === 'available' && complaints
         ? summarizeComplaints(complaints)
@@ -644,8 +642,15 @@ export const getVehicleSafety = tool('nhtsa_get_vehicle_safety', {
       complaints: complaintSummary?.totalCount,
       investigations: investigations?.length,
     });
+    if (investigationLoad.kind === 'ready' && investigationLoad.investigationsFileModifiedAt)
+      ctx.enrich({ investigationsFileModifiedAt: investigationLoad.investigationsFileModifiedAt });
     const stale = investigationLoad.kind === 'ready' && investigationLoad.staleNotice;
-    if (notice || stale) ctx.enrich.notice([stale, notice].filter(Boolean).join(' '));
+    const omitted =
+      input.includeSummary === false && recallResults?.some((row) => 'omittedText' in row)
+        ? 'For omitted recall text, call nhtsa_search_recalls with campaignNumber or with the same make, model and modelYear.'
+        : undefined;
+    if (notice || stale || omitted)
+      ctx.enrich.notice([stale, notice, omitted].filter(Boolean).join(' '));
 
     return {
       ...(safetyRatings && { safetyRatings }),

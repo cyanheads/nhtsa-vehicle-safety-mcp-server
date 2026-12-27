@@ -1,7 +1,7 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.cyanheads/nhtsa-vehicle-safety-mcp-server",
-  "description": "Decode VINs, search recalls, complaints, crash ratings, and investigations.",
+  "description": "Decode VINs and search recalls, bulletins, complaints, crash ratings and investigations.",
   "repository": {
     "url": "https://github.com/cyanheads/nhtsa-vehicle-safety-mcp-server",
     "source": "github"
@@ -21,6 +21,13 @@
       "runtimeHint": "npx",
       "version": "0.12.1",
       "environmentVariables": [
+        {
+          "name": "NHTSA_VEHICLE_PAGING",
+          "description": "Allow limit and offset on vehicle recall lookups. Set false to reject paging in that mode.",
+          "format": "string",
+          "isRequired": false,
+          "default": "true"
+        },
         {
           "name": "NHTSA_CLAMP_LIMITS",
           "description": "Clamp an over-cap page size (limit) or VIN batch to its cap and disclose it with a notice. Set false to reject it instead.",
@@ -87,6 +94,13 @@
           "format": "string",
           "isRequired": false,
           "default": "stateless"
+        },
+        {
+          "name": "NHTSA_VEHICLE_PAGING",
+          "description": "Allow limit and offset on vehicle recall lookups. Set false to reject paging in that mode.",
+          "format": "string",
+          "isRequired": false,
+          "default": "true"
         },
         {
           "name": "NHTSA_CLAMP_LIMITS",

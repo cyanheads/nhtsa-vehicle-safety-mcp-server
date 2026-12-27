@@ -597,7 +597,7 @@ describe('searchInvestigations — summaries in search rows (#52)', () => {
       makes: ['TOYOTA'],
     });
     expect(structured.notice).toBe(
-      'Search rows omit summaries: fetch one investigation by nhtsaId for its full summary, or repeat this search with includeSummary: true.',
+      'Search rows omit summaries. To read any that NHTSA supplies, fetch one investigation by nhtsaId or repeat this search with includeSummary: true.',
     );
     const text = readerText(result.content);
     expect(text).not.toContain('Reports of brake failure');
@@ -634,6 +634,22 @@ describe('searchInvestigations — summaries in search rows (#52)', () => {
     expect(result.structuredContent).not.toHaveProperty('notice');
     expect(readerText(result.content)).toContain(longSummary);
   });
+
+  it.each([{ nhtsaId: 'DP00003' }, { query: 'DP00003', includeSummary: true }])(
+    'leaves an unpublished summary absent for %j',
+    async (input) => {
+      mockService.getInvestigations.mockResolvedValue([
+        { nhtsaId: 'DP00003', vehicles: [{ make: 'GMC', model: 'C/K PICKUP' }] },
+      ]);
+      const result = await runToolContract(searchInvestigations, input);
+      expect(result.structuredContent).toMatchObject({ investigations: [{ nhtsaId: 'DP00003' }] });
+      expect(result.structuredContent).not.toHaveProperty('investigations.0.summary');
+      expect(result.structuredContent).not.toHaveProperty('notice');
+      const text = readerText(result.content);
+      expect(text).toContain('DP00003');
+      expect(text).not.toMatch(/summar(y|ies)/i);
+    },
+  );
 
   it('adds no omission line when no row on the page carried a summary', async () => {
     mockService.getInvestigations.mockResolvedValue([
@@ -694,7 +710,7 @@ describe('searchInvestigations — page limit (#53)', () => {
     expect(result.structuredContent).toMatchObject({ totalCount: 60, returned: 50, limit: 50 });
     const { notice } = result.structuredContent as { notice: string };
     expect(notice).toBe(
-      'limit 51 exceeds the maximum of 50; returned 50 — continue at offset=50. Search rows omit summaries: fetch one investigation by nhtsaId for its full summary, or repeat this search with includeSummary: true.',
+      'limit 51 exceeds the maximum of 50; returned 50 — continue at offset=50. Search rows omit summaries. To read any that NHTSA supplies, fetch one investigation by nhtsaId or repeat this search with includeSummary: true.',
     );
     const text = readerText(result.content);
     expect(text).toContain(
@@ -900,7 +916,7 @@ describe('searchInvestigations — through the flat-file loader (#48, #51)', () 
     expect(readerText(result.content)).toContain('modelYear=2017');
   });
 
-  it('returns every manufacturer and campaign on both surfaces, with no association rows', async () => {
+  it('keeps every manufacturer and campaign alongside grouped ID lookup associations', async () => {
     const result = await runToolContract(searchInvestigations, { nhtsaId: 'EA21002' });
 
     const [investigation] = (result.structuredContent as { investigations: object[] })
@@ -911,8 +927,12 @@ describe('searchInvestigations — through the flat-file loader (#48, #51)', () 
       components: ['ENGINE', 'FUEL SYSTEM, DIESEL'],
       years: [2015, 2017],
       summary: 'EA21002 summary',
+      vehicles: [
+        { make: 'HONDA', model: 'ACCORD', years: [2017] },
+        { make: 'HONDA', model: 'CIVIC', years: [2015] },
+      ],
     });
-    for (const key of ['manufacturer', 'recallCampaign', 'vehicles']) {
+    for (const key of ['manufacturer', 'recallCampaign']) {
       expect(investigation).not.toHaveProperty(key);
     }
     const text = readerText(result.content);

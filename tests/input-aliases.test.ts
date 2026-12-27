@@ -11,6 +11,7 @@ import { decodeVin } from '@/mcp-server/tools/definitions/decode-vin.tool.js';
 import { getSafetyRatings } from '@/mcp-server/tools/definitions/get-safety-ratings.tool.js';
 import { getVehicleSafety } from '@/mcp-server/tools/definitions/get-vehicle-safety.tool.js';
 import { lookupVehicles } from '@/mcp-server/tools/definitions/lookup-vehicles.tool.js';
+import { searchBulletins } from '@/mcp-server/tools/definitions/search-bulletins.tool.js';
 import { searchComplaints } from '@/mcp-server/tools/definitions/search-complaints.tool.js';
 import { searchInvestigations } from '@/mcp-server/tools/definitions/search-investigations.tool.js';
 import { searchRecalls } from '@/mcp-server/tools/definitions/search-recalls.tool.js';
@@ -36,6 +37,7 @@ const cases = [
     expected: { effectiveQuery: 'models make=Honda year=2003' },
   },
   { tool: searchComplaints, args: model, expected: vehicleQuery },
+  { tool: searchBulletins, args: model, expected: { totalCount: 0 } },
   {
     tool: searchInvestigations,
     args: model,
@@ -46,6 +48,7 @@ const cases = [
 
 const upstream = vi.fn(async (url: string) => {
   const { pathname } = new URL(url);
+  if (pathname === '/vehicles/byYmmt') return Response.json({ results: [] });
   if (pathname.endsWith('/FLAT_INV.zip')) {
     const row = 'RQ03001\tHONDA\tACCORD\t2003\tENGINE\tHonda\t20031201\t\t\tTest\tSummary';
     return new Response(zipSync({ 'FLAT_INV.txt': new TextEncoder().encode(row) }));

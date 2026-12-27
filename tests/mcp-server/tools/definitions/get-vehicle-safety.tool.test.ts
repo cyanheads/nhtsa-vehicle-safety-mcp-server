@@ -3,6 +3,7 @@
  * @module tests/mcp-server/tools/definitions/get-vehicle-safety.tool
  */
 
+import type { AnyToolDefinition } from '@cyanheads/mcp-ts-core';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -618,7 +619,7 @@ describe('getVehicleSafety — defect investigations covering the vehicle (#64)'
 
     expect(section.slice(0, 2)).toStrictEqual([
       'Investigations (4)',
-      'Rows leave out summaries: read one with nhtsa_search_investigations, passing its nhtsaId.',
+      'Rows leave out summaries. To read any that NHTSA supplies, pass the nhtsaId to nhtsa_search_investigations.',
     ]);
     expect(section).toContain('PE25018 [C: Closed]');
     expect(section).toContain('Type: PE — Preliminary Evaluation');
@@ -712,7 +713,7 @@ describe('getVehicleSafety — recall notes (#56)', () => {
   it('describes what the notes hold', () => {
     const shape = getVehicleSafety.output.shape.recalls.unwrap().element.shape;
     expect(shape.notes.description).toBe(
-      "NHTSA's recall notes as published: the defect description for many campaigns received before 2000, and NHTSA's hotline sentence on most received since 2010. Omitted when NHTSA sends none.",
+      "NHTSA's recall notes as published: the defect description for many campaigns received before 2000, and NHTSA's hotline sentence on most received since 2010. Omitted when NHTSA sends none or when includeSummary is false and the campaign has a summary.",
     );
   });
 });
@@ -868,6 +869,126 @@ function seedSections(
     );
   }
 }
+
+describe('getVehicleSafety — compact recall text', () => {
+  const vehicle = { make: 'Chevrolet', model: 'Silverado', modelYear: 2014 };
+  const modern = {
+    ...RECALL,
+    notes: 'Hotline number',
+    parkIt: true,
+    parkOutSide: true,
+    overTheAirUpdate: false,
+  };
+  const historic = { ...RECALL_WITHOUT_TEXT, notes: 'Replace *all* wheels.' };
+  beforeEach(() => {
+    seedSections('records', 'records', 'records', 'records');
+    mockService.getRecallsByVehicle.mockResolvedValue([modern, historic]);
+  });
+
+  it('rejects a non-boolean compact mode before requesting sections', async () => {
+    const result = await runToolContract<AnyToolDefinition>(getVehicleSafety, {
+      ...vehicle,
+      includeSummary: 'sometimes',
+    });
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason: 'invalid_arguments' } },
+    });
+    expect(readerText(result.content)).toContain('includeSummary');
+    expect(mockService.getRecallsByVehicle).not.toHaveBeenCalled();
+  });
+
+  it.each([{}, { includeSummary: true }])('preserves full recall text with %j', async (mode) => {
+    const result = await runToolContract(getVehicleSafety, { ...vehicle, ...mode });
+    expect(result.structuredContent).toMatchObject({ recalls: [modern, historic] });
+    expect(result.structuredContent).not.toHaveProperty('notice');
+    const text = readerText(result.content);
+    for (const value of [modern.summary, modern.remedy, modern.notes, historic.notes]) {
+      expect(text).toContain(value);
+    }
+  });
+
+  it('keeps advisories, consequences and notes-only campaigns, and composes retrieval guidance', async () => {
+    mockService.getComplaintsByVehicle.mockResolvedValue([]);
+    mockService.getSafetyRatingVariants.mockRejectedValue(new Error('unavailable'));
+    mockService.getInvestigationsWithin.mockResolvedValue({
+      kind: 'ready',
+      value: [SILVERADO_INVESTIGATION],
+      staleNotice: 'Investigations are stale.',
+    });
+    const result = await runToolContract(getVehicleSafety, { ...vehicle, includeSummary: false });
+    const text = readerText(result.content);
+    expect(result.structuredContent).toMatchObject({
+      recalls: [
+        {
+          campaignNumber: '14V001000',
+          component: 'AIR BAGS',
+          manufacturer: 'General Motors LLC',
+          consequence: modern.consequence,
+          reportReceivedDate: modern.reportReceivedDate,
+          omittedText: ['summary', 'remedy', 'notes'],
+          parkIt: true,
+          parkOutSide: true,
+          overTheAirUpdate: false,
+        },
+        historic,
+      ],
+      warnings: ['NCAP safety ratings could not be retrieved.'],
+      investigations: [{ nhtsaId: 'PE14020' }],
+    });
+    for (const fragment of [
+      'Investigations are stale.',
+      'dataset_models',
+      'nhtsa_search_recalls',
+      'campaignNumber',
+    ]) {
+      expect(result.structuredContent).toMatchObject({ notice: expect.stringContaining(fragment) });
+      expect(text).toContain(fragment);
+    }
+    for (const value of [modern.summary, modern.remedy, modern.notes]) {
+      expect(JSON.stringify(result.structuredContent)).not.toContain(value);
+      expect(text).not.toContain(value);
+    }
+    expect(text).toContain('PARK IT — DO NOT DRIVE | PARK OUTSIDE');
+    expect(text).toContain(modern.consequence);
+    expect(text).toContain('Omitted: summary, remedy, notes');
+    expect(text).toContain(historic.notes);
+    expect(text.split('Summary: Not available')).toHaveLength(2);
+    expect(text.split('Remedy: Not available')).toHaveLength(2);
+  });
+
+  it('discloses a remedy alone without hiding the only defect text', async () => {
+    mockService.getRecallsByVehicle.mockResolvedValue([
+      { ...historic, summary: '   ', remedy: 'Replace part' },
+    ]);
+    const result = await runToolContract(getVehicleSafety, { ...vehicle, includeSummary: false });
+    expect(result.structuredContent).toMatchObject({
+      recalls: [{ ...historic, omittedText: ['remedy'] }],
+    });
+    const text = readerText(result.content);
+    expect(text).toContain('Omitted: remedy');
+    expect(text).toContain('Summary: Not available');
+    expect(text).toContain(historic.notes);
+    expect(text).not.toContain('Replace part');
+  });
+
+  it.each(['failed', 'empty', 'records'] as const)(
+    'gives no retrieval hint without omissions (%s)',
+    async (state) => {
+      seedSections('records', state, 'records', 'records');
+      if (state === 'records') mockService.getRecallsByVehicle.mockResolvedValue([historic]);
+      const result = await runToolContract(getVehicleSafety, { ...vehicle, includeSummary: false });
+      expect(result.isError).not.toBe(true);
+      expect(JSON.stringify(result.structuredContent)).not.toContain('nhtsa_search_recalls');
+      expect(readerText(result.content)).not.toContain('nhtsa_search_recalls');
+      if (state === 'failed') {
+        expect(result.structuredContent).toMatchObject({
+          sectionStatus: { recalls: 'unavailable' },
+        });
+        expect(readerText(result.content)).toContain('Recall data was unavailable');
+      }
+    },
+  );
+});
 
 describe('getVehicleSafety — sections filed under another model name (#47, #61, #64)', () => {
   it.each([

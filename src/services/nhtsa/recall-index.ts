@@ -8,6 +8,8 @@
 
 import type { DateRange } from './date-range.js';
 import type { FlatFileRow, ReadFlatFile } from './flat-file.js';
+import { recallText } from './recall-text.js';
+import { componentMatcher, localText, makeKey } from './search-text.js';
 import type { IndexedRecall } from './types.js';
 
 /**
@@ -49,15 +51,18 @@ interface VehicleKey {
 }
 
 interface Entry {
+  readonly components: readonly string[];
   readonly recall: IndexedRecall;
   readonly vehicles: readonly VehicleKey[];
 }
 
 /** A broad recall search. Absent filters match everything; vehicle filters match one row. */
 export interface RecallSearch {
+  advisory?: 'do_not_drive' | 'park_outside' | undefined;
+  component?: string | undefined;
   dateRange?: DateRange | undefined;
   limit: number;
-  /** Matched against the whole make name, ignoring case. */
+  /** Whole make name, ignoring case, spaces and hyphens. */
   make?: string | undefined;
   /** Matched against the whole model name, ignoring case. */
   model?: string | undefined;
@@ -65,8 +70,15 @@ export interface RecallSearch {
   offset: number;
 }
 
+/** UTC Last-Modified times from the two archives that supplied this index. */
+export interface RecallFilesModifiedAt {
+  post2010?: string;
+  pre2010?: string;
+}
+
 /** One page of a {@link RecallSearch}, with the exact count of every match. */
 export interface RecallSearchPage {
+  recallFilesModifiedAt?: RecallFilesModifiedAt;
   recalls: IndexedRecall[];
   totalCount: number;
 }
@@ -98,17 +110,20 @@ export class RecallIndex {
   }
 
   /**
-   * The model names on rows whose make is `make` (the whole name, ignoring case) and whose model
+   * The model names on rows whose whole make matches after folding separators and whose model
    * year is `modelYear`, each once, uppercased as the index keeps them, in ascending code-unit
    * order. A row whose model year is unknown or 9999 names no model year, so it adds no name.
    */
   modelNames(make: string, modelYear: number): string[] {
-    const upper = make.toUpperCase();
-    // Keys are distinct, so for one make and model year each model name occurs once.
-    return this.vehicles
-      .filter((v) => v.model !== '' && v.make === upper && v.modelYear === modelYear)
-      .map((v) => v.model)
-      .sort();
+    const key = makeKey(make);
+    const names = new Map<string, string>();
+    for (const v of this.vehicles) {
+      if (v.model && v.make === key && v.modelYear === modelYear) {
+        const spelling = localText(v.model);
+        if (!names.has(spelling)) names.set(spelling, v.model);
+      }
+    }
+    return [...names.values()].sort();
   }
 
   /**
@@ -117,23 +132,27 @@ export class RecallIndex {
    * another never match together. Date bounds are inclusive.
    */
   search(query: RecallSearch): RecallSearchPage {
-    const make = query.make?.toUpperCase();
-    const model = query.model?.toUpperCase();
+    const make = query.make && makeKey(query.make);
+    const model = query.model && localText(query.model).toUpperCase();
+    const matchesComponent = query.component && componentMatcher(query.component);
     const { modelYear, offset, limit } = query;
     const after = query.dateRange?.after;
     const before = query.dateRange?.before;
     const byVehicle = Boolean(make || model || modelYear !== undefined);
     const matchesVehicle = (v: VehicleKey): boolean =>
       (!make || v.make === make) &&
-      (!model || v.model === model) &&
+      (!model || localText(v.model) === model) &&
       (modelYear === undefined || v.modelYear === modelYear);
 
     const recalls: IndexedRecall[] = [];
     let totalCount = 0;
-    for (const { recall, vehicles } of this.entries) {
+    for (const { recall, vehicles, components } of this.entries) {
       const received = recall.reportReceivedDate;
       if ((after && received < after) || (before && received > before)) continue;
+      if (query.advisory === 'do_not_drive' && !recall.parkIt) continue;
+      if (query.advisory === 'park_outside' && !recall.parkOutSide) continue;
       if (byVehicle && !vehicles.some(matchesVehicle)) continue;
+      if (matchesComponent && !components.some(matchesComponent)) continue;
       if (totalCount >= offset && recalls.length < limit) recalls.push(recall);
       totalCount++;
     }
@@ -147,11 +166,18 @@ export class RecallIndex {
  */
 export async function loadRecallIndex(
   read: ReadFlatFile,
-  urls: readonly string[],
-): Promise<RecallIndex> {
+  urls: { post2010: string; pre2010: string },
+) {
   const builder = new RecallIndexBuilder();
-  for (const url of urls) await read(url, (row) => builder.add(row));
-  return builder.build();
+  const add = (row: FlatFileRow) => builder.add(row);
+  const post2010 = await read(urls.post2010, add);
+  const pre2010 = await read(urls.pre2010, add);
+  return {
+    index: builder.build(),
+    ...(post2010 || pre2010
+      ? { recallFilesModifiedAt: { ...(post2010 && { post2010 }), ...(pre2010 && { pre2010 }) } }
+      : {}),
+  };
 }
 
 /** A campaign whose components and vehicle rows are still being collected. */
@@ -194,7 +220,7 @@ class RecallIndexBuilder {
     const entries: Entry[] = [];
     for (const { components, recall, vehicles } of this.drafts.values()) {
       if (components.length > 0) recall.component = components.join(COMPONENT_SEPARATOR);
-      entries.push({ recall, vehicles });
+      entries.push({ recall, vehicles, components });
     }
     return new RecallIndex(entries, [...this.keys.values()]);
   }
@@ -209,7 +235,7 @@ class RecallIndexBuilder {
 
   /** The row's vehicle, or undefined when it names no make, model, or usable model year. */
   private vehicleKey(row: FlatFileRow): VehicleKey | undefined {
-    const make = this.name(row.field(FIELD.make));
+    const make = this.name(makeKey(row.field(FIELD.make)));
     const model = this.name(row.field(FIELD.model));
     const yearText = row.field(FIELD.modelYear);
     const modelYear =
@@ -236,10 +262,10 @@ function campaignFields(row: FlatFileRow, campaignNumber: string): IndexedRecall
   const reportReceivedDate = isoDate(row.field(FIELD.receivedDate));
   if (!reportReceivedDate) return;
   const units = row.field(FIELD.potentialUnitsAffected);
-  const summary = row.field(FIELD.summary);
-  const consequence = row.field(FIELD.consequence);
-  const remedy = row.field(FIELD.remedy);
-  const notes = row.field(FIELD.notes);
+  const summary = recallText(row.field(FIELD.summary));
+  const consequence = recallText(row.field(FIELD.consequence));
+  const remedy = recallText(row.field(FIELD.remedy));
+  const notes = recallText(row.field(FIELD.notes));
   const parkIt = advisory(row.field(FIELD.doNotDrive));
   const parkOutSide = advisory(row.field(FIELD.parkOutside));
   return {

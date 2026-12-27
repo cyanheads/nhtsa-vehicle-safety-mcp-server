@@ -7,7 +7,8 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
+import { createCounter, escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
+import { getServerConfig } from '@/config/server-config.js';
 import {
   limitClampNotice,
   limitSchema,
@@ -15,6 +16,7 @@ import {
   type PageLimit,
   resolveLimit,
 } from '@/mcp-server/tools/request-cap.js';
+import { recallFilesModifiedAt, renderRecallDates } from '@/services/nhtsa/bulk-metadata.js';
 import {
   dateRangeSchema,
   describeDateRange,
@@ -29,7 +31,20 @@ import {
   renderNotice,
 } from '@/services/nhtsa/format.js';
 import { getNhtsaService } from '@/services/nhtsa/nhtsa-service.js';
+import { completionSchema } from '@/services/nhtsa/recall-completion.js';
+import {
+  documentIndex,
+  documentsSchema,
+  formatDocuments,
+} from '@/services/nhtsa/safety-documents.js';
+import { localText, requestText } from '@/services/nhtsa/search-text.js';
 import type { IndexedRecall } from '@/services/nhtsa/types.js';
+
+const vehiclePages = createCounter(
+  'nhtsa.recall.vehicle_pages',
+  'Paged vehicle recall lookups',
+  '{lookup}',
+);
 
 const PAGE = {
   tool: 'nhtsa_search_recalls',
@@ -67,7 +82,7 @@ function withoutCampaignText({
 
 export const searchRecalls = tool('nhtsa_search_recalls', {
   description:
-    "Search recall campaigns by campaign number, by vehicle, or across every campaign by make, model, model year, and received date. campaignNumber returns that campaign with every vehicle it covers; make, model, and modelYear together return that vehicle's recalls; any other combination of make, model, modelYear, and dateRange is a broad search of NHTSA's recall files, newest first, paged with limit and offset. Broad-search rows leave out each campaign's summary, consequence, remedy, and notes unless includeSummary is true; the lookups always return them. A broad search matches a campaign when one of its vehicle records carries every vehicle filter given, and the received date it reports can fall one day before the date the other modes report for the same campaign.",
+    "Search recall campaigns by campaign number, by vehicle, or across every campaign by make, model, model year, component, advisory and received date. campaignNumber returns every covered vehicle, the latest reported repair counts when available and document links with includeDocuments enabled. A full make, model and modelYear lookup returns all recalls in NHTSA order unless limit or offset requests a newest-first page. Other filter combinations page through the recall files newest first. Use component and advisory only on these broad searches. Broad-search rows leave out each campaign's summary, consequence, remedy, and notes unless includeSummary is true; the lookups always return them. A broad search matches a campaign when one of its vehicle records carries every vehicle filter given, and the received date it reports can fall one day before the date the other modes report for the same campaign.",
   annotations: { readOnlyHint: true },
   inputAliases: { year: 'modelYear' },
   input: z.object({
@@ -81,7 +96,7 @@ export const searchRecalls = tool('nhtsa_search_recalls', {
       .string()
       .optional()
       .describe(
-        'Vehicle make (e.g., "Toyota"). With model and modelYear, looks up that vehicle\'s recalls; otherwise a broad-search filter matching the whole make name, ignoring case.',
+        'Vehicle make (e.g., "Toyota"). With model and modelYear, looks up that vehicle\'s recalls; otherwise a broad-search filter matching the whole make name, ignoring case, spaces and hyphens.',
       ),
     model: z
       .string()
@@ -96,10 +111,28 @@ export const searchRecalls = tool('nhtsa_search_recalls', {
       .describe(
         "Model year, a whole number. With make and model, looks up that vehicle's recalls; otherwise a broad-search filter.",
       ),
+    component: z
+      .string()
+      .optional()
+      .describe(
+        'Broad search only. Case-insensitive substring within any single component name, e.g. TRACTION BATTERY.',
+      ),
+    advisory: z
+      .enum(['do_not_drive', 'park_outside'])
+      .optional()
+      .describe(
+        'Broad search only. Campaigns issued with this advisory, regardless of whether individual vehicles have since been repaired.',
+      ),
     dateRange: dateRangeSchema
       .optional()
       .describe(
         'Inclusive received-date bounds in YYYY-MM-DD, in every mode; a bound alone is a broad search. Blank bounds are unset; records without a usable date are excluded only with active bounds.',
+      ),
+    includeDocuments: z
+      .boolean()
+      .optional()
+      .describe(
+        'With campaignNumber, list document links and posting dates for each matching campaign. Off by default. Other searches return guidance instead.',
       ),
     includeSummary: z
       .boolean()
@@ -110,7 +143,7 @@ export const searchRecalls = tool('nhtsa_search_recalls', {
     limit: limitSchema()
       .optional()
       .describe(
-        `Campaigns per page of a broad search. Defaults to ${PAGE.defaultLimit}; at most ${PAGE.maxLimit} per page. Not accepted with campaignNumber or a full make + model + modelYear lookup, which return every match.`,
+        `Campaigns per broad or vehicle page. Defaults to ${PAGE.defaultLimit}; at most ${PAGE.maxLimit} per page. Omit both limit and offset for all vehicle recalls. Unavailable with campaignNumber.`,
       ),
     offset: z
       .number()
@@ -118,7 +151,7 @@ export const searchRecalls = tool('nhtsa_search_recalls', {
       .min(0)
       .optional()
       .describe(
-        'Pagination offset into the newest-first results of a broad search. Defaults to 0. Not accepted with campaignNumber or a full make + model + modelYear lookup.',
+        'Skip this many newest-first broad or vehicle matches. Defaults to 0. Unavailable with campaignNumber.',
       ),
   }),
   output: z.object({
@@ -127,12 +160,18 @@ export const searchRecalls = tool('nhtsa_search_recalls', {
         z
           .object({
             campaignNumber: z.string().describe('NHTSA campaign number'),
+            documents: documentsSchema.optional(),
+            completion: completionSchema
+              .optional()
+              .describe(
+                'Latest submitted quarterly or annual completion report for this full campaign number, when available on campaign lookups.',
+              ),
             manufacturer: z.string().describe('Vehicle/equipment manufacturer'),
             component: z
               .string()
               .optional()
               .describe(
-                'Affected component. A broad search joins all of the campaign\'s components with " | ".',
+                'Campaign and vehicle lookups show only the API component, which can differ from the component that matched. A broad search joins all of the campaign\'s components with " | ".',
               ),
             summary: z
               .string()
@@ -198,17 +237,19 @@ export const searchRecalls = tool('nhtsa_search_recalls', {
           .describe('A single recall campaign'),
       )
       .describe('Matching recall campaigns; in a broad search, one page of them'),
-    totalCount: z
-      .number()
-      .describe('Total recalls matching criteria; in a broad search, across every page'),
-    returned: z.number().optional().describe('Broad search only: campaigns in this page'),
-    offset: z
-      .number()
+    totalCount: z.number().describe('Total matching recalls across all pages'),
+    pageScope: z
+      .literal('vehicle')
       .optional()
-      .describe('Broad search only: pagination offset used for this page'),
-    limit: z.number().optional().describe('Broad search only: pagination limit used for this page'),
+      .describe(
+        'Identifies a vehicle page, which retains the campaign text even when includeSummary is false.',
+      ),
+    returned: z.number().optional().describe('Campaigns on this broad or vehicle page'),
+    offset: z.number().optional().describe('Offset used for this broad or vehicle page'),
+    limit: z.number().optional().describe('Limit used for this broad or vehicle page'),
   }),
   enrichment: {
+    recallFilesModifiedAt,
     effectiveQuery: z
       .string()
       .describe(
@@ -218,23 +259,26 @@ export const searchRecalls = tool('nhtsa_search_recalls', {
       .string()
       .optional()
       .describe(
-        'Guidance when no recalls match: for a broad search, which filters to relax; for a vehicle lookup or a broad search by make or model, that nhtsa_lookup_vehicles operation="dataset_models" lists the model names a make and model year go by and tags the ones recall records use "recalls". Also explains a date range that excluded every recall, a broad-search page past the last match, a limit lowered to the page maximum, and how to get back the campaign text a broad-search page leaves out. Includes the last successful load time when broad-search recall data is stale.',
+        'Guidance when no recalls match: for a broad search, which filters to relax; for a vehicle lookup or a broad search by make or model, that nhtsa_lookup_vehicles operation="dataset_models" lists the model names a make and model year go by and tags the ones recall records use "recalls". Also explains a date range that excluded every recall, an offset past the last match, a limit lowered to the page maximum, and how to get back the campaign text a broad-search page leaves out. Explains unavailable reports or documents and includes the last successful load time for stale reports or broad-search data.',
       ),
   },
-  enrichmentTrailer: { notice: { render: renderNotice } },
+  enrichmentTrailer: {
+    notice: { render: renderNotice },
+    recallFilesModifiedAt: { render: renderRecallDates },
+  },
   errors: [
     {
       reason: 'mode_conflict',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'campaignNumber was combined with make, model, or modelYear; or limit or offset was sent with campaignNumber or a full make + model + modelYear lookup.',
+      when: 'A campaign lookup included vehicle fields or paging, a lookup included component or advisory, or vehicle paging is disabled.',
       recovery: 'Use either campaignNumber or make + model + modelYear, not both.',
     },
     {
       reason: 'missing_required_combo',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'No campaignNumber, make, model, modelYear, or active dateRange bound was supplied.',
+      when: 'No campaignNumber, make, model, modelYear, component, advisory or active dateRange bound was supplied.',
       recovery:
-        'Provide a campaignNumber, or at least one of make, model, modelYear, or a dateRange bound; make, model, and modelYear together look up one vehicle.',
+        'Provide a campaignNumber, or at least one of make, model, modelYear, component, advisory, or a dateRange bound; make, model, and modelYear together look up one vehicle.',
     },
     {
       reason: 'limit_too_large',
@@ -269,13 +313,14 @@ export const searchRecalls = tool('nhtsa_search_recalls', {
     input = {
       ...input,
       campaignNumber: input.campaignNumber?.trim() || undefined,
-      make: input.make?.trim() || undefined,
-      model: input.model?.trim() || undefined,
+      make: (input.make && requestText(input.make)) || undefined,
+      model: (input.model && requestText(input.model)) || undefined,
+      component: (input.component && localText(input.component).trim()) || undefined,
     };
     const dateRange = normalizeDateRange(input.dateRange, 'dateRange');
     const dateQuery = describeDateRange('dateRange', dateRange);
 
-    if (input.campaignNumber && (input.make || input.model || input.modelYear)) {
+    if (input.campaignNumber && (input.make || input.model || input.modelYear !== undefined)) {
       throw ctx.fail(
         'mode_conflict',
         'Provide either campaignNumber OR make/model/modelYear, not both.',
@@ -285,16 +330,23 @@ export const searchRecalls = tool('nhtsa_search_recalls', {
       input.make && input.model && input.modelYear != null
         ? { make: input.make, model: input.model, modelYear: input.modelYear }
         : undefined;
-    if (
-      (input.campaignNumber || vehicle) &&
-      (input.limit !== undefined || input.offset !== undefined)
-    ) {
+    if ((input.component || input.advisory) && (input.campaignNumber || vehicle)) {
+      throw ctx.fail('mode_conflict', 'component and advisory are broad-search filters only.', {
+        recovery: {
+          hint: 'Drop component and advisory for a lookup, or omit campaignNumber and at least one vehicle field for a broad search.',
+        },
+      });
+    }
+    const paging = input.limit !== undefined || input.offset !== undefined;
+    if (paging && (input.campaignNumber || (vehicle && !getServerConfig().vehiclePaging))) {
       throw ctx.fail(
         'mode_conflict',
-        'limit and offset page a broad search only; a campaignNumber or full make + model + modelYear lookup returns every match at once.',
+        input.campaignNumber
+          ? 'A campaign number returns every match at once.'
+          : 'Vehicle recall paging is disabled on this server.',
         {
           recovery: {
-            hint: 'Drop limit and offset to get every match at once, or page a broad search instead: replace campaignNumber with make, model, modelYear, or a dateRange bound, or leave one of make, model, and modelYear out of a vehicle lookup.',
+            hint: 'Drop limit and offset to get every match at once, or omit campaignNumber and at least one vehicle field to page a broad search.',
           },
         },
       );
@@ -302,6 +354,7 @@ export const searchRecalls = tool('nhtsa_search_recalls', {
 
     // Campaign number lookup; a 6-character number can cover several campaigns
     if (input.campaignNumber) {
+      const deadlineMs = Date.now() + 45_000;
       const campaigns = await svc.getRecallCampaigns(input.campaignNumber, ctx.signal);
       ctx.log.info('Campaign lookup', {
         campaignNumber: input.campaignNumber,
@@ -316,9 +369,42 @@ export const searchRecalls = tool('nhtsa_search_recalls', {
       }
 
       ctx.enrich({ effectiveQuery: [input.campaignNumber, dateQuery].filter(Boolean).join(' ') });
-      const recalls = campaigns
-        .filter((campaign) => matchesDateRange(campaign.receivedDate, dateRange))
-        .map((campaign) => ({
+      const matching = campaigns.filter((campaign) =>
+        matchesDateRange(campaign.receivedDate, dateRange),
+      );
+      const notices: string[] = [];
+      const remainingMs = Math.max(0, deadlineMs - Date.now());
+      const waitMs = Math.min(20_000, remainingMs);
+      ctx.signal.throwIfAborted();
+      const [reports, links] = await Promise.all([
+        matching.length && waitMs > 0
+          ? svc.getRecallCompletionWithin(waitMs, ctx.signal)
+          : undefined,
+        matching.length && input.includeDocuments && remainingMs > 0
+          ? documentIndex(
+              'recalls',
+              input.campaignNumber.toUpperCase(),
+              ctx.signal,
+              AbortSignal.timeout(remainingMs),
+            )
+          : undefined,
+      ]);
+      ctx.signal.throwIfAborted();
+      if (matching.length && reports?.kind !== 'ready')
+        notices.push(
+          reports?.kind === 'pending'
+            ? 'Recall completion reports are still loading. Retry later for reported counts.'
+            : 'Recall completion reports are unavailable. Retry later for reported counts.',
+        );
+      if (reports?.kind === 'ready' && reports.staleNotice) notices.push(reports.staleNotice);
+      const recalls = matching.map((campaign) => {
+        const documents = links?.get(campaign.campaignNumber.toUpperCase());
+        if (input.includeDocuments && !documents)
+          notices.push(`NHTSA documents could not be loaded for ${campaign.campaignNumber}.`);
+        const completion = reports?.kind === 'ready' && reports.value.get(campaign.campaignNumber);
+        return {
+          ...(documents && { documents }),
+          ...(completion && { completion }),
           campaignNumber: campaign.campaignNumber,
           manufacturer: campaign.manufacturer,
           component: campaign.component,
@@ -339,18 +425,33 @@ export const searchRecalls = tool('nhtsa_search_recalls', {
           ...(campaign.overTheAirUpdate !== undefined
             ? { overTheAirUpdate: campaign.overTheAirUpdate }
             : {}),
-        }));
+        };
+      });
       if (recalls.length === 0)
-        ctx.enrich.notice(
+        notices.push(
           campaigns.length === 1
             ? 'The campaign exists, but no recalls match the date range. Broaden or remove the date bounds.'
             : `The campaign number covers ${campaigns.length} campaigns, but none match the date range. Broaden or remove the date bounds.`,
         );
+      if (notices.length) ctx.enrich.notice(notices.join(' '));
       return { recalls, totalCount: recalls.length };
     }
 
+    const notices: string[] = [];
+    if (input.includeDocuments)
+      notices.push('Use includeDocuments with campaignNumber to list documents for a recall.');
     // Vehicle-scoped lookup
     if (vehicle) {
+      const pageLimit = paging ? resolveLimit(ctx, PAGE, input.limit) : undefined;
+      if (pageLimit?.kind === 'rejected')
+        throw ctx.fail('limit_too_large', limitTooLargeMessage(pageLimit));
+      if (pageLimit) {
+        vehiclePages.add(1);
+        ctx.log.info('Paged vehicle recall lookup', {
+          limit: pageLimit.applied,
+          offset: input.offset ?? 0,
+        });
+      }
       const all = await svc.getRecallsByVehicle(
         vehicle.make,
         vehicle.model,
@@ -372,30 +473,50 @@ export const searchRecalls = tool('nhtsa_search_recalls', {
         .join(' ');
       ctx.enrich({ effectiveQuery });
       if (all.length > 0 && recalls.length === 0) {
-        ctx.enrich.notice(
+        notices.push(
           'The vehicle has recalls, but none match the date range. Broaden or remove the date bounds.',
         );
       } else if (all.length === 0) {
-        ctx.enrich.notice(
+        notices.push(
           'No recalls found. This vehicle may have no recalls on file, or NHTSA may list them under another model name. List the names with nhtsa_lookup_vehicles operation="dataset_models" for this make and model year, then search recalls under each name it tags "recalls". If a name tagged "recalls" still finds none, search it with make and model and no modelYear: that broad search matches the recall files\' spelling.',
         );
       }
 
-      return { recalls, totalCount: recalls.length };
+      const totalCount = recalls.length;
+      if (pageLimit) {
+        const limit = pageLimit.applied;
+        const offset = input.offset ?? 0;
+        recalls.sort(
+          (a, b) =>
+            b.reportReceivedDate.localeCompare(a.reportReceivedDate) ||
+            b.campaignNumber.localeCompare(a.campaignNumber),
+        );
+        const rows = recalls.slice(offset, offset + limit);
+        const page = { limit, offset, totalCount, returned: rows.length };
+        const clamp = limitClampNotice(pageLimit, page);
+        if (clamp) notices.push(clamp);
+        if (totalCount && !rows.length) notices.push(outOfBoundsMessage(page));
+        if (notices.length) ctx.enrich.notice(notices.join(' '));
+        return { ...page, pageScope: 'vehicle' as const, recalls: rows };
+      }
+      if (notices.length) ctx.enrich.notice(notices.join(' '));
+      return { recalls, totalCount };
     }
 
     // Broad search of the recall flat files
-    const { make, model, modelYear } = input;
+    const { make, model, modelYear, component, advisory } = input;
     const filters = [
       ...(make ? ['make'] : []),
       ...(model ? ['model'] : []),
       ...(modelYear != null ? ['modelYear'] : []),
+      ...(component ? ['component'] : []),
+      ...(advisory ? ['advisory'] : []),
       ...(dateRange ? ['dateRange'] : []),
     ];
     if (filters.length === 0) {
       throw ctx.fail(
         'missing_required_combo',
-        "Provide campaignNumber for one recall, make + model + modelYear for one vehicle's recalls, or at least one of make, model, modelYear, or a dateRange bound to search every campaign.",
+        "Provide campaignNumber for one recall, make + model + modelYear for one vehicle's recalls, or at least one of make, model, modelYear, component, advisory, or a dateRange bound to search every campaign.",
       );
     }
     const pageLimit = resolveLimit(ctx, PAGE, input.limit);
@@ -404,9 +525,21 @@ export const searchRecalls = tool('nhtsa_search_recalls', {
     }
     const limit = pageLimit.applied;
     const offset = input.offset ?? 0;
-    const notices: string[] = [];
-    const { recalls, totalCount } = await svc.searchRecallFiles(
-      { make, model, modelYear, dateRange, limit, offset },
+    const {
+      recalls,
+      totalCount,
+      recallFilesModifiedAt: modifiedAt,
+    } = await svc.searchRecallFiles(
+      {
+        make,
+        model,
+        modelYear,
+        dateRange,
+        limit,
+        offset,
+        ...(component && { component }),
+        ...(advisory && { advisory }),
+      },
       ctx.signal,
       (notice) => notices.push(notice),
     );
@@ -424,10 +557,13 @@ export const searchRecalls = tool('nhtsa_search_recalls', {
     });
 
     ctx.enrich({
+      ...(modifiedAt && { recallFilesModifiedAt: modifiedAt }),
       effectiveQuery: [
         make && `make=${make.toUpperCase()}`,
         model && `model=${model.toUpperCase()}`,
         modelYear != null && `modelYear=${modelYear}`,
+        component && `component=${component}`,
+        advisory && `advisory=${advisory}`,
         dateQuery,
       ]
         .filter(Boolean)
@@ -465,10 +601,8 @@ export const searchRecalls = tool('nhtsa_search_recalls', {
       return [{ type: 'text' as const, text: page ? `${none}\n\n${page}` : none }];
     }
 
-    // Only a broad search reports paging fields, and format() sees the result alone. A lookup
-    // states blank campaign text as "Not available" (#55); a broad row prints only the text it
-    // carries, since includeSummary decides whether it carries any.
-    const broad = result.returned !== undefined;
+    // Lookups show unavailable fields explicitly. Broad rows omit text unless requested.
+    const broad = result.returned !== undefined && !result.pageScope;
     const textLine = (label: string, value: string | undefined) =>
       value || !broad ? [`**${label}:** ${formatText(value)}`] : [];
 
@@ -487,6 +621,12 @@ export const searchRecalls = tool('nhtsa_search_recalls', {
         lines.push(`**Units Affected:** ${r.potentialUnitsAffected}`);
       }
       lines.push(`**Date:** ${escapeMarkdownInline(r.reportReceivedDate)}`);
+      if (r.completion) {
+        const c = r.completion;
+        lines.push(
+          `**Completion:** ${escapeMarkdownInline(c.reportingPeriod)} (submitted ${c.submittedDate}) — ${c.unitsInvolved} involved, ${c.unitsRemedied} remedied, ${c.unitsUnreachable} unreachable, ${c.unitsRemoved} removed`,
+        );
+      }
       lines.push(`**Manufacturer:** ${escapeMarkdownInline(r.manufacturer)}`);
       lines.push(`**Advisories:** ${formatRecallAdvisories(r)}`);
       if (r.investigationId) {
@@ -510,6 +650,7 @@ export const searchRecalls = tool('nhtsa_search_recalls', {
         ...(r.notes ? [`**Notes:** ${escapeMarkdownInline(r.notes)}`] : []),
       ];
       if (details.length > 0) lines.push('', ...details);
+      if (r.documents) lines.push(...formatDocuments(r.documents));
       lines.push('');
     }
 
@@ -517,11 +658,9 @@ export const searchRecalls = tool('nhtsa_search_recalls', {
   },
 });
 
-/**
- * A broad search's page line, with the next offset while matches remain past it. Undefined for
- * the lookups, which return every match at once and carry no paging fields.
- */
+/** A broad or vehicle page, with the next offset while matches remain. */
 function formatPage(result: {
+  pageScope?: 'vehicle' | undefined;
   limit?: number | undefined;
   offset?: number | undefined;
   returned?: number | undefined;
@@ -534,7 +673,7 @@ function formatPage(result: {
     limit !== undefined && `limit ${limit}`,
   ].filter(Boolean);
   if (parts.length === 0) return;
-  const line = `**Page:** ${parts.join(', ')}, newest received date first\n`;
+  const line = `**Page:** ${result.pageScope ? 'vehicle, ' : ''}${parts.join(', ')}, newest received date first\n`;
   const nextPage = nextPageHint({ offset: offset ?? 0, returned: returned ?? 0, totalCount });
   return nextPage ? `${line}\n${nextPage}` : line;
 }

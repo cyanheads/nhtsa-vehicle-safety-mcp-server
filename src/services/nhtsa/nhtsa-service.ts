@@ -5,23 +5,32 @@
  * @module services/nhtsa/nhtsa-service
  */
 
-import { serviceUnavailable, timeout } from '@cyanheads/mcp-ts-core/errors';
+import { z } from '@cyanheads/mcp-ts-core';
+import { serviceUnavailable, timeout, validationError } from '@cyanheads/mcp-ts-core/errors';
 import { httpErrorFromResponse } from '@cyanheads/mcp-ts-core/utils';
 
+import { ComplaintCache } from './complaint-cache.js';
 import {
   type BoundedLoad,
   FlatFileCache,
   type FlatFileRow,
   type ReadFlatFile,
 } from './flat-file.js';
-import { loadRecallIndex, type RecallSearch, type RecallSearchPage } from './recall-index.js';
+import { loadRecallCompletion } from './recall-completion.js';
+import {
+  loadRecallIndex,
+  type RecallFilesModifiedAt,
+  type RecallSearch,
+  type RecallSearchPage,
+} from './recall-index.js';
+import { recallText } from './recall-text.js';
+import { requestText } from './search-text.js';
 import type {
   AffectedVehicle,
   Complaint,
   DecodedVin,
   Investigation,
   NhtsaResponse,
-  RawComplaint,
   RawProductModel,
   RawRecallByVehicle,
   RawRecallCampaignDirect,
@@ -54,6 +63,8 @@ const RETRY_BASE_MS = 1000;
  * deadline.
  */
 const REQUEST_TIMEOUT_MS = 30_000;
+// Allow retries past one attempt while leaving time for clients with a 60 s deadline.
+const COMPLAINT_DOWNLOAD_TIMEOUT_MS = 45_000;
 /** The flat files refresh daily. */
 const FLAT_FILE_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 /**
@@ -80,6 +91,33 @@ export const MANUFACTURER_RESULT_CAP = VPIC_MANUFACTURER_PAGE_SIZE * MANUFACTURE
  * make and model year holds.
  */
 const PRODUCT_MODELS_MAX = 5000;
+
+const complaintRow = z.object({
+  components: z.string().nullish(),
+  crash: z.boolean().nullish(),
+  dateComplaintFiled: z.string().nullish(),
+  dateOfIncident: z.string().nullish(),
+  fire: z.boolean().nullish(),
+  manufacturer: z.string().nullish(),
+  numberOfDeaths: z.number().nullish(),
+  numberOfInjuries: z.number().nullish(),
+  odiNumber: z.number().nullish(),
+  summary: z.string().nullish(),
+  vin: z.string().nullish(),
+});
+
+/** A failed or partial response must never be retained as a complete list. */
+const complaintResponse = z
+  .object({
+    count: z.number().optional(),
+    Count: z.number().optional(),
+    results: z.array(complaintRow),
+  })
+  .refine(
+    ({ count, Count, results }) =>
+      (count === undefined || count === results.length) &&
+      (Count === undefined || Count === results.length),
+  );
 
 /** Normalize sparse upstream strings by trimming and omitting blank values. */
 function normalizeOptionalString(value?: string | null): string | undefined {
@@ -211,10 +249,6 @@ function normalizeDisplacementLiters(value?: string): string | undefined {
   return rounded === 0 ? value : String(rounded);
 }
 
-function toError(error: unknown, fallbackMessage: string): Error {
-  return error instanceof Error ? error : new Error(fallbackMessage);
-}
-
 /**
  * Wait `ms` before a retry, rejecting with `signal.reason` if `signal` aborts first. Runs on the
  * global `setTimeout` rather than `node:timers/promises`, so fake timers drive it.
@@ -257,6 +291,7 @@ function isEmptyResultEnvelope(body: unknown): boolean {
 type FetchInit = Omit<RequestInit, 'signal'> & { signal?: AbortSignal | undefined };
 
 export class NhtsaService {
+  private readonly complaints = new ComplaintCache();
   private readonly investigations = new FlatFileCache({
     label: 'NHTSA investigations data',
     load: loadInvestigations,
@@ -265,7 +300,14 @@ export class NhtsaService {
   });
   private readonly recallFiles = new FlatFileCache({
     label: 'NHTSA recall data',
-    load: (read) => loadRecallIndex(read, [FLAT_RCL_POST_2010_URL, FLAT_RCL_PRE_2010_URL]),
+    load: (read) =>
+      loadRecallIndex(read, { post2010: FLAT_RCL_POST_2010_URL, pre2010: FLAT_RCL_PRE_2010_URL }),
+    timeoutMs: FLAT_FILE_LOAD_TIMEOUT_MS,
+    ttlMs: FLAT_FILE_CACHE_TTL_MS,
+  });
+  private readonly completion = new FlatFileCache({
+    label: 'NHTSA recall completion data',
+    load: loadRecallCompletion,
     timeoutMs: FLAT_FILE_LOAD_TIMEOUT_MS,
     ttlMs: FLAT_FILE_CACHE_TTL_MS,
   });
@@ -302,6 +344,15 @@ export class NhtsaService {
         try {
           return (await res.json()) as T;
         } catch (error) {
+          signal?.throwIfAborted();
+          if (composed.aborted || (error instanceof Error && error.name === 'TimeoutError')) {
+            lastError = timeout(
+              'The NHTSA response body timed out.',
+              { endpoint },
+              { cause: error },
+            );
+            continue;
+          }
           /**
            * A proxy can answer 200 with an HTML page. The parser's message quotes the body on
            * Node, so the failure is reported by status and endpoint, with the parse error as cause.
@@ -313,7 +364,11 @@ export class NhtsaService {
                   { endpoint, status: res.status },
                   { cause: error },
                 )
-              : toError(error, `NHTSA API response body failed to read for ${endpoint}`);
+              : serviceUnavailable(
+                  'The NHTSA response ended before it could be read.',
+                  { endpoint, status: res.status },
+                  { cause: error },
+                );
           continue;
         }
       }
@@ -330,6 +385,7 @@ export class NhtsaService {
         try {
           body = await res.json();
         } catch {
+          signal?.throwIfAborted();
           throw await httpErrorFromResponse(res, { service: 'NHTSA', data: { endpoint } });
         }
         if (isEmptyResultEnvelope(body)) {
@@ -343,6 +399,20 @@ export class NhtsaService {
   }
 
   // ── Recalls ──────────────────────────────────────────────────────
+
+  /** The caller validates the safety data envelope for the chosen route. */
+  getSafetyData(
+    path: 'vehicles/byYmmt' | 'safetyIssues/byNhtsaId',
+    params: URLSearchParams,
+    signal: AbortSignal,
+  ): Promise<unknown> {
+    return this.fetchJson<unknown>(`${NHTSA_API}/${path}?${params}`, { signal });
+  }
+
+  /** Both report files must load before any campaign can use the new counts. */
+  getRecallCompletionWithin(waitMs: number, signal?: AbortSignal) {
+    return this.completion.getWithin(waitMs, signal);
+  }
 
   /** Fetch all recalls for a specific vehicle (no pagination). */
   async getRecallsByVehicle(
@@ -387,7 +457,8 @@ export class NhtsaService {
     signal?: AbortSignal,
     onStale?: (notice: string) => void,
   ): Promise<RecallSearchPage> {
-    return (await this.recallFiles.get(signal, onStale)).search(query);
+    const { index, ...metadata } = await this.recallFiles.get(signal, onStale);
+    return { ...index.search(query), ...metadata };
   }
 
   /**
@@ -400,28 +471,41 @@ export class NhtsaService {
     make: string,
     modelYear: number,
     signal?: AbortSignal,
-  ): Promise<BoundedLoad<string[]>> {
+  ): Promise<BoundedLoad<string[]> & { recallFilesModifiedAt?: RecallFilesModifiedAt }> {
     const index = await this.recallFiles.getWithin(REQUEST_TIMEOUT_MS, signal);
-    return index.kind === 'ready'
-      ? { ...index, value: index.value.modelNames(make, modelYear) }
-      : index;
+    if (index.kind !== 'ready') return index;
+    const { index: records, ...metadata } = index.value;
+    return { ...index, value: records.modelNames(make, modelYear), ...metadata };
   }
 
   // ── Complaints ───────────────────────────────────────────────────
 
-  /** Fetch all complaints for a specific vehicle (no pagination). */
-  async getComplaintsByVehicle(
+  /** Shared, unfiltered vehicle reports. Callers must not sort or edit them in place. */
+  getComplaintsByVehicle(
     make: string,
     model: string,
     modelYear: number,
     signal?: AbortSignal,
   ): Promise<Complaint[]> {
-    const params = new URLSearchParams({ make, model, modelYear: String(modelYear) });
-    const data = await this.fetchJson<NhtsaResponse<RawComplaint>>(
-      `${NHTSA_API}/complaints/complaintsByVehicle?${params}`,
-      { signal },
+    make = requestText(make);
+    model = requestText(model);
+    const key = JSON.stringify([make.toLowerCase(), model.toLowerCase(), modelYear]);
+    return this.complaints.get(
+      key,
+      async (deadline) => {
+        const params = new URLSearchParams({ make, model, modelYear: String(modelYear) });
+        const body = await this.fetchJson<unknown>(
+          `${NHTSA_API}/complaints/complaintsByVehicle?${params}`,
+          { signal: deadline },
+        );
+        const parsed = complaintResponse.safeParse(body);
+        if (!parsed.success)
+          throw serviceUnavailable('NHTSA returned an invalid complaint list. Retry the request.');
+        return parsed.data.results.map((raw) => normalizeComplaint(raw, modelYear));
+      },
+      COMPLAINT_DOWNLOAD_TIMEOUT_MS,
+      signal,
     );
-    return (data.results ?? []).map((raw) => normalizeComplaint(raw, modelYear));
   }
 
   /**
@@ -464,8 +548,16 @@ export class NhtsaService {
     model: string,
     signal?: AbortSignal,
   ): Promise<SafetyRatingVariant[]> {
+    // NCAP rejects encoded slashes. Keep model separators literal without letting URL resolve dot segments.
+    const segments = model.split('/');
+    if (segments.some((part) => part === '.' || part === '..')) {
+      throw validationError(
+        'An NCAP model cannot contain a "." or ".." path segment. Check the model with nhtsa_lookup_vehicles operation="dataset_models".',
+      );
+    }
+    const modelPath = segments.map(encodeURIComponent).join('/');
     const data = await this.fetchJson<NhtsaResponse<RawSafetyRatingVariant>>(
-      `${NHTSA_API}/SafetyRatings/modelyear/${modelYear}/make/${encodeURIComponent(make)}/model/${encodeURIComponent(model)}`,
+      `${NHTSA_API}/SafetyRatings/modelyear/${modelYear}/make/${encodeURIComponent(make)}/model/${modelPath}`,
       { signal },
     );
     return (data.Results ?? [])
@@ -536,11 +628,17 @@ export class NhtsaService {
    * Get all investigations from cache, refreshing if stale (24 h TTL). Concurrent cold calls
    * share one load of FLAT_INV.zip; aborting `signal` rejects only this caller.
    */
-  getInvestigations(
+  async getInvestigations(
     signal?: AbortSignal,
     onStale?: (notice: string) => void,
+    onModified?: (modifiedAt: string) => void,
   ): Promise<Investigation[]> {
-    return this.investigations.get(signal, onStale);
+    const { records, investigationsFileModifiedAt } = await this.investigations.get(
+      signal,
+      onStale,
+    );
+    if (investigationsFileModifiedAt) onModified?.(investigationsFileModifiedAt);
+    return records;
   }
 
   /**
@@ -548,8 +646,13 @@ export class NhtsaService {
    * `pending` when it is still running then (it runs on for the cache), `failed` when it failed.
    * Rejects only with `signal.reason`.
    */
-  getInvestigationsWithin(signal?: AbortSignal): Promise<BoundedLoad<Investigation[]>> {
-    return this.investigations.getWithin(REQUEST_TIMEOUT_MS, signal);
+  async getInvestigationsWithin(
+    signal?: AbortSignal,
+  ): Promise<BoundedLoad<Investigation[]> & { investigationsFileModifiedAt?: string }> {
+    const result = await this.investigations.getWithin(REQUEST_TIMEOUT_MS, signal);
+    if (result.kind !== 'ready') return result;
+    const { records, ...metadata } = result.value;
+    return { ...result, value: records, ...metadata };
   }
 
   // ── VPIC Lookups ─────────────────────────────────────────────────
@@ -661,10 +764,10 @@ function normalizeRecallByVehicle(r: RawRecallByVehicle): Recall {
     manufacturer: r.Manufacturer,
     component: r.Component,
     ...omitUndefined({
-      summary: normalizeOptionalString(r.Summary),
-      consequence: normalizeOptionalString(r.Consequence),
-      remedy: normalizeOptionalString(r.Remedy),
-      notes: normalizeOptionalString(r.Notes),
+      summary: recallText(r.Summary),
+      consequence: recallText(r.Consequence),
+      remedy: recallText(r.Remedy),
+      notes: recallText(r.Notes),
     }),
     reportReceivedDate: normalizeDate(r.ReportReceivedDate),
     ...(r.parkIt !== undefined ? { parkIt: r.parkIt } : {}),
@@ -739,10 +842,10 @@ function normalizeRecallCampaign(
     campaignNumber: r.NHTSACampaignNumber,
     manufacturer: r.Manufacturer,
     ...omitUndefined({
-      summary: normalizeOptionalString(r.Summary),
-      consequence: normalizeOptionalString(r.Consequence),
-      remedy: normalizeOptionalString(r.Remedy),
-      notes: normalizeOptionalString(r.Notes),
+      summary: recallText(r.Summary),
+      consequence: recallText(r.Consequence),
+      remedy: recallText(r.Remedy),
+      notes: recallText(r.Notes),
       potentialUnitsAffected: normalizeOptionalNumber(r.PotentialNumberofUnitsAffected),
     }),
     receivedDate: normalizeDate(r.ReportReceivedDate),
@@ -775,7 +878,7 @@ function normalizeVpicManufacturer(r: RawVpicManufacturer): VpicManufacturer {
  * `modelYear` is the year the caller queried, which is also the model year of every complaint
  * the endpoint returns for that query — it is the second bound `resolveIncidentDate` needs.
  */
-function normalizeComplaint(r: RawComplaint, modelYear?: number): Complaint {
+function normalizeComplaint(r: z.infer<typeof complaintRow>, modelYear?: number): Complaint {
   const dateComplaintFiled = normalizeComplaintDate(r.dateComplaintFiled);
   return omitUndefined({
     odiNumber: normalizeOptionalNumber(r.odiNumber),
@@ -902,6 +1005,13 @@ function normalizeDecodedVin(r: RawVpicDecodedVin, fallbackVin?: string): Decode
       model,
       modelYear,
       bodyClass,
+      bodyCabType: normalizeOptionalString(r.BodyCabType),
+      series: normalizeOptionalString(r.Series),
+      series2: normalizeOptionalString(r.Series2),
+      gvwr: normalizeOptionalString(r.GVWR),
+      additionalErrorText: normalizeOptionalString(r.AdditionalErrorText),
+      possibleValues: normalizeOptionalString(r.PossibleValues),
+      suggestedVin: normalizeOptionalString(r.SuggestedVIN),
       vehicleType,
       driveType,
       engineCylinders,
@@ -968,17 +1078,23 @@ interface InvestigationDraft {
  * cache holds them newest-opened first: `openDate` descending, `nhtsaId` descending within a
  * day, records with no open date last. Each record's `years` is ascending.
  */
-async function loadInvestigations(read: ReadFlatFile): Promise<Investigation[]> {
+async function loadInvestigations(read: ReadFlatFile) {
   const grouped = new Map<string, InvestigationDraft>();
-  await read(ODI_FLAT_INV_URL, (row) => mergeFlatInvRow(row, grouped));
+  const investigationsFileModifiedAt = await read(ODI_FLAT_INV_URL, (row) =>
+    mergeFlatInvRow(row, grouped),
+  );
   const investigations = Array.from(grouped.values(), ({ record }) => {
     record.years.sort((a, b) => a - b);
     return record;
   });
-  return investigations.sort(
+  investigations.sort(
     (a, b) =>
       descendingAbsentLast(a.openDate, b.openDate) || descendingAbsentLast(a.nhtsaId, b.nhtsaId),
   );
+  return {
+    records: investigations,
+    ...(investigationsFileModifiedAt && { investigationsFileModifiedAt }),
+  };
 }
 
 /** Descending string order, with an absent value after every present one. */

@@ -7,6 +7,12 @@ import { z } from '@cyanheads/mcp-ts-core';
 import { parseEnvConfig } from '@cyanheads/mcp-ts-core/config';
 
 const ServerConfigSchema = z.object({
+  vehiclePaging: z
+    .stringbool()
+    .default(true)
+    .describe(
+      'Accept limit and offset on vehicle recall lookups. Disable to restore the paging conflict.',
+    ),
   clampLimits: z
     .stringbool()
     .default(true)
@@ -24,6 +30,9 @@ let _config: ServerConfig | undefined;
  * @throws {McpError} `ConfigurationError` naming the variable when a value fails to parse.
  */
 export function getServerConfig(): ServerConfig {
-  _config ??= parseEnvConfig(ServerConfigSchema, { clampLimits: 'NHTSA_CLAMP_LIMITS' });
+  _config ??= parseEnvConfig(ServerConfigSchema, {
+    clampLimits: 'NHTSA_CLAMP_LIMITS',
+    vehiclePaging: 'NHTSA_VEHICLE_PAGING',
+  });
   return _config;
 }

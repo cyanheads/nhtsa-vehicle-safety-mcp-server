@@ -14,6 +14,7 @@ import {
   type PageLimit,
   resolveLimit,
 } from '@/mcp-server/tools/request-cap.js';
+import { complaintSummarySchema, summarizeComplaints } from '@/services/nhtsa/complaint-summary.js';
 import {
   classifyDateRange,
   dateRangeSchema,
@@ -28,12 +29,19 @@ import {
   renderNotice,
 } from '@/services/nhtsa/format.js';
 import { getNhtsaService } from '@/services/nhtsa/nhtsa-service.js';
-import type { UnreliableIncidentDateReason } from '@/services/nhtsa/types.js';
 import {
-  buildComponentBreakdown,
-  splitComponentNames,
-  UNRELIABLE_INCIDENT_DATE_REASONS,
+  componentMatcher,
+  localText,
+  matchesTerms,
+  queryTerms,
+  requestText,
+} from '@/services/nhtsa/search-text.js';
+import type {
+  Complaint,
+  ComponentBreakdown,
+  UnreliableIncidentDateReason,
 } from '@/services/nhtsa/types.js';
+import { splitComponentNames, UNRELIABLE_INCIDENT_DATE_REASONS } from '@/services/nhtsa/types.js';
 
 const PAGE = {
   tool: 'nhtsa_search_complaints',
@@ -97,15 +105,46 @@ function formatComplaintSeverity(complaint: {
   return reported.length > 0 ? reported.join(' | ') : undefined;
 }
 
+const outcome = z.enum(['crash', 'fire', 'injury', 'death']);
+
+function reported(c: Complaint, severity: z.infer<typeof outcome>): boolean {
+  switch (severity) {
+    case 'crash':
+    case 'fire':
+      return c[severity] === true;
+    case 'injury':
+      return c.numberOfInjuries !== undefined && c.numberOfInjuries > 0;
+    case 'death':
+      return c.numberOfDeaths !== undefined && c.numberOfDeaths > 0;
+  }
+}
+
+function formatCounts(counts: Omit<ComponentBreakdown, 'component' | 'count'>): string {
+  const { crashCount, fireCount, injuryCount, deathCount } = counts;
+  return `${crashCount} ${pluralize(crashCount, 'crash', 'crashes')}, ${fireCount} ${pluralize(fireCount, 'fire')}, ${injuryCount} ${pluralize(injuryCount, 'injury', 'injuries')}, ${deathCount} ${pluralize(deathCount, 'death')}`;
+}
+
 export const searchComplaints = tool('nhtsa_search_complaints', {
   description:
-    'Search consumer safety complaints filed with NHTSA for a specific vehicle. Returns a component breakdown over all matching complaints plus a paginated slice of the most recent complaints. Use for common problems, failure patterns, or owner-reported issues.',
+    'Search consumer safety complaints filed with NHTSA for a specific vehicle. Combine narrative, severity, component and filing date filters. Totals and component counts cover all matches before paging. Narrative counts reflect the words owners used, not failure rates. Complaint data may be cached for up to ten minutes.',
   annotations: { readOnlyHint: true },
   inputAliases: { year: 'modelYear' },
   input: z.object({
     make: z.string().trim().min(1).describe('Nonblank vehicle manufacturer.'),
     model: z.string().trim().min(1).describe('Nonblank vehicle model.'),
     modelYear: z.number().int().describe('Model year, a whole number.'),
+    query: z
+      .string()
+      .optional()
+      .describe(
+        'Search complaint summaries for every term in any order, ignoring case. Terms match within words. Use double quotes for a phrase, e.g. "rod bearing" stall. Blank means unset.',
+      ),
+    severity: z
+      .array(outcome)
+      .optional()
+      .describe(
+        'Keep complaints reporting any selected outcome. Crash and fire require a true flag, injury and death a positive reported count. An empty list leaves outcomes unfiltered.',
+      ),
     component: z
       .string()
       .optional()
@@ -132,24 +171,10 @@ export const searchComplaints = tool('nhtsa_search_complaints', {
       ),
   }),
   output: z.object({
-    totalCount: z.number().describe('Total complaints matching criteria'),
+    ...complaintSummarySchema.shape,
     returned: z.number().describe('Number of complaints in this page'),
     offset: z.number().describe('Pagination offset used for this page'),
     limit: z.number().describe('Pagination limit used for this page'),
-    componentBreakdown: z
-      .array(
-        z
-          .object({
-            component: z.string().describe('Component name'),
-            count: z.number().describe('Number of complaints'),
-            crashCount: z.number().describe('Complaints involving crashes'),
-            fireCount: z.number().describe('Complaints involving fires'),
-            injuryCount: z.number().describe('Total injuries reported'),
-            deathCount: z.number().describe('Total deaths reported'),
-          })
-          .describe('Complaint counts for a single component'),
-      )
-      .describe('Complaints grouped by component, sorted by frequency'),
     complaints: z
       .array(
         z
@@ -196,12 +221,14 @@ export const searchComplaints = tool('nhtsa_search_complaints', {
   enrichment: {
     effectiveQuery: z
       .string()
-      .describe('"make model modelYear" with optional component and filing date filters applied.'),
+      .describe(
+        '"make model modelYear" with active component, narrative, severity and filing date filters.',
+      ),
     notice: z
       .string()
       .optional()
       .describe(
-        'Guidance when no complaints match the vehicle (NHTSA may file them under another model name), when the component filter or filing date range excludes every complaint, when the requested page overshoots the result set, or when limit was lowered to the page maximum. Also counts complaints excluded because their filing dates are unknown.',
+        'Guidance when the vehicle has no complaints, filters exclude every complaint, the requested page overshoots the result set, or limit was lowered to the page maximum. Counts otherwise matching complaints excluded for unknown filing dates.',
       ),
   },
   enrichmentTrailer: { notice: { render: renderNotice } },
@@ -230,7 +257,12 @@ export const searchComplaints = tool('nhtsa_search_complaints', {
 
   async handler(input, ctx) {
     const dateRange = normalizeDateRange(input.dateRange, 'dateRange');
-    input = { ...input, component: input.component?.trim() || undefined };
+    const make = requestText(input.make);
+    const model = requestText(input.model);
+    const component = localText(input.component ?? '').trim();
+    const query = localText(input.query ?? '').trim();
+    const severity = [...new Set(input.severity)];
+    const terms = query ? queryTerms(query) : undefined;
     const pageLimit = resolveLimit(ctx, PAGE, input.limit);
     if (pageLimit.kind === 'rejected') {
       throw ctx.fail('limit_too_large', limitTooLargeMessage(pageLimit));
@@ -238,28 +270,25 @@ export const searchComplaints = tool('nhtsa_search_complaints', {
     const svc = getNhtsaService();
     const limit = pageLimit.applied;
     const offset = input.offset ?? 0;
-    const onFile = await svc.getComplaintsByVehicle(
-      input.make,
-      input.model,
-      input.modelYear,
-      ctx.signal,
-    );
-    const filter = input.component?.toUpperCase();
-    const componentMatches = filter
-      ? onFile.filter((c) =>
-          splitComponentNames(c.components).some((name) => name.toUpperCase().includes(filter)),
-        )
-      : onFile;
+    const onFile = await svc.getComplaintsByVehicle(make, model, input.modelYear, ctx.signal);
+    const matchesComponent = component && componentMatcher(component);
+    const matches =
+      matchesComponent || terms || severity.length
+        ? onFile.filter((c) => {
+            if (severity.length && !severity.some((value) => reported(c, value))) return false;
+            if (matchesComponent && !splitComponentNames(c.components).some(matchesComponent))
+              return false;
+            return !terms || matchesTerms(terms, c.summary);
+          })
+        : onFile;
     let unknownDates = 0;
     const complaints = dateRange
-      ? componentMatches.filter(({ dateComplaintFiled }) => {
+      ? matches.filter(({ dateComplaintFiled }) => {
           const status = classifyDateRange(dateComplaintFiled, dateRange);
           if (status === 'unknown') unknownDates++;
           return status === 'inside';
         })
-      : componentMatches;
-
-    const breakdown = buildComponentBreakdown(complaints);
+      : matches;
 
     const sorted = [...complaints].sort(
       (a, b) =>
@@ -269,10 +298,11 @@ export const searchComplaints = tool('nhtsa_search_complaints', {
     const page = sorted.slice(offset, offset + limit);
 
     ctx.log.info('Complaint search', {
-      make: input.make,
-      model: input.model,
+      make,
+      model,
       modelYear: input.modelYear,
-      component: input.component,
+      component,
+      severity,
       total: complaints.length,
       returned: page.length,
       offset,
@@ -280,8 +310,10 @@ export const searchComplaints = tool('nhtsa_search_complaints', {
     });
 
     const effectiveQuery = [
-      `${input.make} ${input.model} ${input.modelYear}`,
-      input.component && `component=${input.component}`,
+      `${make} ${model} ${input.modelYear}`,
+      component && `component=${component}`,
+      query && `query=${query}`,
+      severity.length > 0 && `severity=${severity.join(',')}`,
       describeDateRange('dateRange', dateRange),
     ]
       .filter(Boolean)
@@ -305,7 +337,19 @@ export const searchComplaints = tool('nhtsa_search_complaints', {
       notices.push(
         'No complaints found. This vehicle may have no complaints on file, or NHTSA may list them under another model name. List the names with nhtsa_lookup_vehicles operation="dataset_models" for this make and model year, then search complaints under each.',
       );
-    } else if (componentMatches.length === 0) {
+    } else if (terms?.length === 0) {
+      notices.push('Supply words in query or omit it to search without a narrative filter.');
+    } else if (!matches.length && (query || severity.length)) {
+      const filters = [
+        component && 'component',
+        query && 'query',
+        severity.length && 'severity',
+      ].filter(Boolean);
+      notices.push(
+        `The vehicle has complaints, but none match the selected filters. Try removing a filter (${filters.join(', ')}).`,
+      );
+      if (query) notices.push('Try fewer terms or another wording.');
+    } else if (matches.length === 0) {
       notices.push(
         dateRange
           ? 'The vehicle has complaints, but none match the component filter. Omit component and dateRange to see all complaints.'
@@ -313,7 +357,7 @@ export const searchComplaints = tool('nhtsa_search_complaints', {
       );
     } else if (complaints.length === 0) {
       notices.push(
-        unknownDates === componentMatches.length
+        unknownDates === matches.length
           ? 'Omit dateRange to include complaints with unknown filing dates.'
           : 'No known filing dates match the filing date range. Broaden or omit dateRange to see more complaints.',
       );
@@ -323,32 +367,31 @@ export const searchComplaints = tool('nhtsa_search_complaints', {
     if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
 
     return {
-      totalCount: complaints.length,
+      ...summarizeComplaints(complaints),
       returned: page.length,
       offset,
       limit,
-      componentBreakdown: breakdown,
       complaints: page,
     };
   },
 
   format: (result) => {
+    const total = `**${result.totalCount} complaint(s)** (${formatCounts(result)})`;
     if (result.totalCount === 0) {
-      return [{ type: 'text' as const, text: 'No complaints found matching the search criteria.' }];
+      return [
+        {
+          type: 'text' as const,
+          text: `${total}\n\nNo complaints found matching the search criteria. Returned ${result.returned}, offset ${result.offset}, limit ${result.limit}.`,
+        },
+      ];
     }
 
-    const lines = [`**${result.totalCount} complaint(s)**\n`];
+    const lines = [total];
 
     lines.push('## Component Breakdown\n');
     for (const b of result.componentBreakdown) {
-      const flags = [
-        `${b.crashCount} ${pluralize(b.crashCount, 'crash', 'crashes')}`,
-        `${b.fireCount} ${pluralize(b.fireCount, 'fire')}`,
-        `${b.injuryCount} ${pluralize(b.injuryCount, 'injury', 'injuries')}`,
-        `${b.deathCount} ${pluralize(b.deathCount, 'death')}`,
-      ].join(', ');
       lines.push(
-        `- **${escapeMarkdownInline(b.component)}:** ${b.count} ${pluralize(b.count, 'complaint')} (${flags})`,
+        `- **${escapeMarkdownInline(b.component)}:** ${b.count} ${pluralize(b.count, 'complaint')} (${formatCounts(b)})`,
       );
     }
 

@@ -5,6 +5,7 @@
 
 import { JsonRpcErrorCode, timeout } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { zipSync } from 'fflate';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('@/services/nhtsa/nhtsa-service.js', () => ({
@@ -13,7 +14,7 @@ vi.mock('@/services/nhtsa/nhtsa-service.js', () => ({
 }));
 
 /** The server's clamp mode, flipped per test; the environment parsing has its own suite. */
-const serverConfig = vi.hoisted(() => ({ clampLimits: true }));
+const serverConfig = vi.hoisted(() => ({ clampLimits: true, vehiclePaging: true }));
 vi.mock('@/config/server-config.js', () => ({ getServerConfig: () => serverConfig }));
 
 import { searchRecalls } from '@/mcp-server/tools/definitions/search-recalls.tool.js';
@@ -23,14 +24,17 @@ import { firstText, readerText } from '../../../helpers/content.js';
 const mockService = {
   getRecallsByVehicle: vi.fn(),
   getRecallCampaigns: vi.fn(),
+  getRecallCompletionWithin: vi.fn(),
   searchRecallFiles: vi.fn(),
 };
 
 beforeEach(() => {
   vi.mocked(getNhtsaService).mockReturnValue(mockService as any);
   for (const fn of Object.values(mockService)) fn.mockReset();
+  mockService.getRecallCompletionWithin.mockResolvedValue({ kind: 'ready', value: new Map() });
   mockService.searchRecallFiles.mockRejectedValue(new Error('unexpected recall-file search'));
   serverConfig.clampLimits = true;
+  serverConfig.vehiclePaging = true;
 });
 
 const sampleRecall = {
@@ -635,10 +639,10 @@ describe('searchRecalls — broad search (#37)', () => {
       expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
       expect(error.data.reason).toBe('missing_required_combo');
       expect(error.data.recovery?.hint).toBe(
-        'Provide a campaignNumber, or at least one of make, model, modelYear, or a dateRange bound; make, model, and modelYear together look up one vehicle.',
+        'Provide a campaignNumber, or at least one of make, model, modelYear, component, advisory, or a dateRange bound; make, model, and modelYear together look up one vehicle.',
       );
       expect(readerText(result.content)).toContain(
-        'at least one of make, model, modelYear, or a dateRange bound',
+        'at least one of make, model, modelYear, component, advisory, or a dateRange bound',
       );
       expectNoUpstreamWork();
     },
@@ -650,18 +654,33 @@ describe('searchRecalls — broad search (#37)', () => {
     { make: 'Toyota', model: 'Camry', modelYear: 2020, limit: 10 },
     { make: 'Toyota', model: 'Camry', modelYear: 2020, offset: 0 },
   ])('fails %j with mode_conflict before upstream work', async (args) => {
+    serverConfig.vehiclePaging = false;
     const result = await runToolContract(searchRecalls, args);
 
     expect(result.isError).toBe(true);
     const error = envelopeOf(result);
     expect(error.data.reason).toBe('mode_conflict');
     expect(error.message).toBe(
-      'limit and offset page a broad search only; a campaignNumber or full make + model + modelYear lookup returns every match at once.',
+      'campaignNumber' in args
+        ? 'A campaign number returns every match at once.'
+        : 'Vehicle recall paging is disabled on this server.',
     );
     expect(error.data.recovery?.hint).toBe(
-      'Drop limit and offset to get every match at once, or page a broad search instead: replace campaignNumber with make, model, modelYear, or a dateRange bound, or leave one of make, model, and modelYear out of a vehicle lookup.',
+      'Drop limit and offset to get every match at once, or omit campaignNumber and at least one vehicle field to page a broad search.',
     );
     expect(readerText(result.content)).toContain('Drop limit and offset');
+    expectNoUpstreamWork();
+  });
+
+  it('applies strict limits to a paged vehicle before fetching', async () => {
+    serverConfig.clampLimits = false;
+    const result = await runToolContract(searchRecalls, {
+      make: 'Ford',
+      model: 'Explorer',
+      modelYear: 2020,
+      limit: 51,
+    });
+    expect(envelopeOf(result).data.reason).toBe('limit_too_large');
     expectNoUpstreamWork();
   });
 
@@ -963,6 +982,12 @@ describe("searchRecalls — NHTSA's recall notes (#56)", () => {
   });
 });
 
+/** A complete report index with no entry for the campaigns under test. */
+function unrelatedReport() {
+  const row = 'Kia\t23V877000\t\t\t\t\t8\t2025-4\t79812\t12565\t16293\t12976\t20260128';
+  return new Response(zipSync({ 'reports.txt': new TextEncoder().encode(row) }));
+}
+
 describe('searchRecalls — campaign text NHTSA sends as null (#55)', () => {
   const fetchMock = vi.fn();
   /** 66V008001 for a 1967 Dodge Dart, as api.nhtsa.gov returns it: the campaign text is null. */
@@ -991,6 +1016,7 @@ describe('searchRecalls — campaign text NHTSA sends as null (#55)', () => {
     fetchMock.mockReset();
     fetchMock.mockImplementation(async (url: string) => {
       const { hostname, pathname } = new URL(url);
+      if (pathname.endsWith('_Rpts.zip')) return unrelatedReport();
       if (
         hostname !== 'api.nhtsa.gov' ||
         (pathname !== '/recalls/campaignNumber' && pathname !== '/recalls/recallsByVehicle')
@@ -1123,6 +1149,7 @@ describe('searchRecalls — campaign numbers through the campaignNumber endpoint
     fetchMock.mockReset();
     fetchMock.mockImplementation(async (url: string) => {
       const { hostname, pathname, searchParams } = new URL(url);
+      if (pathname.endsWith('_Rpts.zip')) return unrelatedReport();
       if (hostname !== 'api.nhtsa.gov' || pathname !== '/recalls/campaignNumber') {
         throw new Error('unmocked fetch');
       }

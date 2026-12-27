@@ -135,6 +135,30 @@ describe('fetchJson retry', () => {
     expect(mockFetch).toHaveBeenCalledTimes(2);
   });
 
+  it('propagates cancellation during the last body read without replacing its reason', async () => {
+    const controller = new AbortController();
+    const reason = new Error('Caller stopped');
+    mockFetch
+      .mockResolvedValueOnce(jsonResponse({}, 503))
+      .mockResolvedValueOnce(jsonResponse({}, 503))
+      .mockImplementationOnce(
+        async () =>
+          new Response(
+            new ReadableStream({
+              start(body) {
+                controller.abort(reason);
+                body.error(new TypeError('interrupted response'));
+              },
+            }),
+          ),
+      );
+    const result = await throughBackoff(
+      getNhtsaService().getRecallsByVehicle('Ford', 'Explorer', 2020, controller.signal),
+    );
+    expect(result).toBe(reason);
+    expect(mockFetch).toHaveBeenCalledTimes(3);
+  });
+
   it('waits 1 s before the second attempt and 2 s before the third, then stops', async () => {
     mockFetch.mockImplementation(async () => jsonResponse({}, 503));
     let settled = false;
@@ -1842,7 +1866,8 @@ describe('getInvestigations caching (flat-file source)', () => {
     ]);
   });
 
-  it('retains memory in proportion to the kept fields, not the decompressed file (#54)', async () => {
+  /** Only the archive stays live during the measurement, independent of the decoded fixture. */
+  function retentionFixture() {
     const ids = 256;
     const rowsPerId = 16;
     const summaryChars = 4000;
@@ -1882,8 +1907,12 @@ describe('getInvestigations caching (flat-file source)', () => {
     const text = new TextEncoder().encode(lines.join('\n'));
     const textBytes = text.length;
     const zipped = zipSync({ 'FLAT_INV.txt': [text, { level: 1 }] });
-    lines.length = 0;
+    return { ids, rowsPerId, textBytes, zipped };
+  }
 
+  const fixture = retentionFixture();
+  it('retains memory in proportion to the kept fields, not the decompressed file (#54)', async () => {
+    const { ids, rowsPerId, textBytes, zipped } = fixture;
     /** Network-sized body chunks: delivered as one chunk, V8 shows no retention to measure. */
     const chunkBytes = 16 * 1024;
     mockFetch.mockImplementation(async (url: string) => {

@@ -6,6 +6,7 @@
  * @module services/nhtsa/investigation-match
  */
 
+import { localText, makeKey } from './search-text.js';
 import type { Investigation } from './types.js';
 
 /**
@@ -73,15 +74,20 @@ export function matchedModels(
   investigation: Investigation,
   filter: InvestigationVehicleFilter,
 ): string[] | undefined {
-  const make = filter.make?.toLowerCase();
-  const model = filter.model?.toLowerCase();
+  const make = filter.make && localText(filter.make).toLowerCase();
+  const wholeMake = make && makeKey(make);
+  const model = filter.model && localText(filter.model).toLowerCase();
   const { modelYear } = filter;
   let matched = false;
   const models: string[] = [];
   for (const vehicle of investigation.vehicles) {
     if (
-      (make === undefined || (vehicle.make?.toLowerCase().includes(make) ?? false)) &&
-      (model === undefined || (vehicle.model?.toLowerCase().includes(model) ?? false)) &&
+      (make === undefined ||
+        (vehicle.make !== undefined &&
+          (localText(vehicle.make).toLowerCase().includes(make) ||
+            makeKey(vehicle.make) === wholeMake))) &&
+      (model === undefined ||
+        (vehicle.model !== undefined && localText(vehicle.model).toLowerCase().includes(model))) &&
       (modelYear === undefined || vehicle.year === modelYear)
     ) {
       matched = true;

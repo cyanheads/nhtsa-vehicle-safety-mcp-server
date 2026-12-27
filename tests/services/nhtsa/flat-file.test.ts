@@ -520,11 +520,11 @@ describe('FlatFileCache shared load', () => {
 });
 
 describe('FlatFileCache bounded wait', () => {
-  it('keeps a cold 429 classified and honors its raw Retry-After header', async () => {
+  it('keeps a cold 429 classified with Retry-After in whole seconds', async () => {
     serve(() => new Response(null, { status: 429, headers: { 'Retry-After': '180' } }));
     await expect(rowsCache().get()).rejects.toMatchObject({
       code: JsonRpcErrorCode.RateLimited,
-      data: { retryAfter: '180' },
+      data: { retryAfter: 180 },
     });
   });
 

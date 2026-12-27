@@ -15,8 +15,10 @@ import {
   type PageLimit,
   resolveLimit,
 } from '@/mcp-server/tools/request-cap.js';
+import { recallFilesModifiedAt, renderRecallDates } from '@/services/nhtsa/bulk-metadata.js';
 import { formatText, outOfBoundsMessage, renderNotice } from '@/services/nhtsa/format.js';
 import { getNhtsaService, MANUFACTURER_RESULT_CAP } from '@/services/nhtsa/nhtsa-service.js';
+import { localText, requestText } from '@/services/nhtsa/search-text.js';
 import {
   DATASET_MODEL_LISTS,
   type DatasetModel,
@@ -47,9 +49,10 @@ function mergeDatasetModels(lists: Record<DatasetModelList, string[]>): DatasetM
     for (const name of lists[list]) {
       const modelName = name.trim().toUpperCase();
       if (!modelName) continue;
-      const entry = merged.get(modelName) ?? { modelName, listedBy: [] };
+      const key = localText(modelName);
+      const entry = merged.get(key) ?? { modelName, listedBy: [] };
       if (!entry.listedBy.includes(list)) entry.listedBy.push(list);
-      merged.set(modelName, entry);
+      merged.set(key, entry);
     }
   }
   return [...merged.values()].sort((a, b) =>
@@ -186,6 +189,7 @@ export const lookupVehicles = tool('nhtsa_lookup_vehicles', {
       ),
   }),
   enrichment: {
+    recallFilesModifiedAt,
     effectiveQuery: z
       .string()
       .describe('The operation with key args, e.g. "models make=Toyota year=2020".'),
@@ -207,7 +211,10 @@ export const lookupVehicles = tool('nhtsa_lookup_vehicles', {
       .describe('Manufacturer records retrieved before pagination, when the cap was reached.'),
     cap: z.number().optional().describe('Maximum manufacturer records a single lookup retrieves.'),
   },
-  enrichmentTrailer: { notice: { render: renderNotice } },
+  enrichmentTrailer: {
+    notice: { render: renderNotice },
+    recallFilesModifiedAt: { render: renderRecallDates },
+  },
   errors: [
     {
       reason: 'inactive_argument',
@@ -236,8 +243,8 @@ export const lookupVehicles = tool('nhtsa_lookup_vehicles', {
     const offset = input.offset ?? 0;
     input = {
       ...input,
-      make: input.make?.trim() || undefined,
-      manufacturer: input.manufacturer?.trim() || undefined,
+      make: requestText(input.make ?? '') || undefined,
+      manufacturer: requestText(input.manufacturer ?? '') || undefined,
     };
     const takesYear = input.operation === 'models' || input.operation === 'dataset_models';
     const takesMake =
@@ -287,8 +294,10 @@ export const lookupVehicles = tool('nhtsa_lookup_vehicles', {
          * containing the filter matches, both uppercased as `dataset_models` compares make names.
          */
         const makes = await svc.getAllMakes(ctx.signal);
-        const filter = input.make?.toUpperCase();
-        const all = filter ? makes.filter((m) => m.makeName.toUpperCase().includes(filter)) : makes;
+        const filter = input.make && localText(input.make).toUpperCase();
+        const all = filter
+          ? makes.filter((m) => localText(m.makeName).toUpperCase().includes(filter))
+          : makes;
         const slice = all.slice(offset, offset + limit);
         ctx.log.info('VPIC makes lookup', {
           make: input.make,
@@ -475,11 +484,13 @@ export const lookupVehicles = tool('nhtsa_lookup_vehicles', {
          * VPIC matches make names partially ("Smart" also returns SMART TRAILERS, INC.), so keep
          * only the requested make's models, as the other lists hold.
          */
-        const makeKey = make.toUpperCase();
+        const makeKey = localText(make).toUpperCase();
         const all = mergeDatasetModels({
           products,
           ncap,
-          vpic: vpic.filter((m) => m.makeName.toUpperCase() === makeKey).map((m) => m.modelName),
+          vpic: vpic
+            .filter((m) => localText(m.makeName).toUpperCase() === makeKey)
+            .map((m) => m.modelName),
           recalls: recalls.kind === 'ready' ? recalls.value : [],
         });
         const slice = all.slice(offset, offset + limit);
@@ -501,6 +512,8 @@ export const lookupVehicles = tool('nhtsa_lookup_vehicles', {
           slice.length,
           `No model names found for make "${make}" in model year ${modelYear}. ${VERIFY_MAKE}`,
         );
+        if (recalls.kind === 'ready' && recalls.recallFilesModifiedAt)
+          ctx.enrich({ recallFilesModifiedAt: recalls.recallFilesModifiedAt });
         if (recalls.kind === 'ready' && recalls.staleNotice) notices.push(recalls.staleNotice);
         if (recalls.kind === 'pending') {
           notices.push(

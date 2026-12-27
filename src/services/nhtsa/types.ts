@@ -71,21 +71,6 @@ export interface RawRecallCampaignDirect {
   Summary: string | null;
 }
 
-/** /complaints/complaintsByVehicle — camelCase. A complaint with no incident date sends it as null. */
-export interface RawComplaint {
-  components?: string;
-  crash?: boolean;
-  dateComplaintFiled?: string;
-  dateOfIncident?: string | null;
-  fire?: boolean;
-  manufacturer?: string;
-  numberOfDeaths?: number;
-  numberOfInjuries?: number;
-  odiNumber?: number;
-  summary?: string;
-  vin?: string;
-}
-
 /** /SafetyRatings/modelyear/.../make/.../model/... — variant list. */
 export interface RawSafetyRatingVariant {
   VehicleDescription?: string;
@@ -342,6 +327,7 @@ export interface SafetyRating {
 export interface DecodedVin {
   abs?: string;
   adaptiveCruiseControl?: string;
+  additionalErrorText?: string;
   airBagLocCurtain?: string;
   airBagLocFront?: string;
   airBagLocKnee?: string;
@@ -350,6 +336,7 @@ export interface DecodedVin {
   backupCamera?: string;
   blindSpotIntervention?: string;
   blindSpotWarning?: string;
+  bodyCabType?: string;
   bodyClass?: string;
   crashImminentBraking?: string;
   driveType?: string;
@@ -362,6 +349,7 @@ export interface DecodedVin {
   errorText?: string;
   forwardCollisionWarning?: string;
   fuelType?: string;
+  gvwr?: string;
   laneCenteringAssistance?: string;
   laneDepartureWarning?: string;
   laneKeepingAssistance?: string;
@@ -374,8 +362,12 @@ export interface DecodedVin {
   plantCity?: string;
   plantCountry?: string;
   plantState?: string;
+  possibleValues?: string;
   rearAutomaticEmergencyBraking?: string;
   rearCrossTrafficAlert?: string;
+  series?: string;
+  series2?: string;
+  suggestedVin?: string;
   tpmsType?: string;
   tractionControl?: string;
   trim?: string;

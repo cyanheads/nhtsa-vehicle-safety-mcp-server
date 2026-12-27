@@ -152,6 +152,13 @@ const decodedVinSchema = z
     engineHP: z.string().optional().describe('Engine horsepower'),
     fuelType: z.string().optional().describe('Primary fuel type'),
     trim: z.string().optional().describe('Trim level'),
+    series: z
+      .string()
+      .optional()
+      .describe('VPIC series, which may distinguish models such as Silverado 1500 and 2500.'),
+    series2: z.string().optional().describe('Additional series reported by VPIC.'),
+    bodyCabType: z.string().optional().describe('Cab configuration.'),
+    gvwr: z.string().optional().describe('Gross vehicle weight rating class and range.'),
     manufacturer: z.string().optional().describe('Full manufacturer name'),
     plantCity: z.string().optional().describe('Manufacturing plant city'),
     plantState: z.string().optional().describe('Manufacturing plant state'),
@@ -191,6 +198,20 @@ const decodedVinSchema = z
     adaptiveCruiseControl: feature('Adaptive Cruise Control (ACC)'),
     errorCode: z.string().optional().describe('VPIC error code (0 = no error)'),
     errorText: z.string().optional().describe('VPIC error or warning text'),
+    additionalErrorText: z
+      .string()
+      .optional()
+      .describe('VPIC advisory that can accompany even errorCode 0.'),
+    suggestedVin: z
+      .string()
+      .optional()
+      .describe(
+        'VPIC suggestion. ! marks a position in error. Verify with the original VIN before decoding again.',
+      ),
+    possibleValues: z
+      .string()
+      .optional()
+      .describe('Position and possible replacement characters reported by VPIC.'),
   })
   .describe('Decoded details for a single VIN');
 
@@ -272,7 +293,7 @@ export const decodeVin = tool('nhtsa_decode_vin', {
       .string()
       .optional()
       .describe(
-        `Present when VINs past the first ${MAX_BATCH_SIZE} were deferred to deferredVins, or when VINs decoded with VPIC warnings (errorCode != 0) — check errorCode/errorText per vehicle.`,
+        `Present when VINs past the first ${MAX_BATCH_SIZE} were deferred to deferredVins or VPIC reported warnings, including additionalErrorText on a code-zero result.`,
       ),
   },
   enrichmentTrailer: { notice: { render: renderNotice } },
@@ -360,11 +381,21 @@ export const decodeVin = tool('nhtsa_decode_vin', {
         `vin names ${named} VINs, more than the ${MAX_BATCH_SIZE} one call decodes: decoded the first ${toDecode.length} and returned the other ${deferredVins.length} in deferredVins — pass deferredVins as vin to decode them.`,
       );
     }
-    const partialDecodes = vehicles.filter((v) => v.errorCode != null && v.errorCode !== '0');
-    if (partialDecodes.length > 0) {
+    const warnings = vehicles.filter(
+      (v) =>
+        (v.errorCode != null && v.errorCode !== '0') ||
+        v.additionalErrorText ||
+        v.suggestedVin ||
+        v.possibleValues,
+    );
+    if (warnings.length > 0) {
       notices.push(
-        `${partialDecodes.length} VIN${partialDecodes.length === 1 ? '' : 's'} decoded with VPIC warnings — check errorCode/errorText per vehicle for decode quality.`,
+        `${warnings.length} VIN${warnings.length === 1 ? '' : 's'} decoded with VPIC warnings — check errorCode/errorText per vehicle for decode quality.`,
       );
+      const advice = new Set(
+        warnings.flatMap((v) => (v.additionalErrorText ? [v.additionalErrorText] : [])),
+      );
+      notices.push(...advice);
     }
     if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
 
@@ -396,6 +427,11 @@ export const decodeVin = tool('nhtsa_decode_vin', {
         );
       }
 
+      if (v.errorCode == null && v.errorText) lines.push(`**VPIC message:** ${esc(v.errorText)}`);
+      if (v.additionalErrorText) lines.push(`**VPIC advisory:** ${esc(v.additionalErrorText)}`);
+      if (v.suggestedVin)
+        lines.push(`**Suggested VIN:** ${esc(v.suggestedVin)} (! marks a position in error)`);
+      if (v.possibleValues) lines.push(`**Possible values:** ${esc(v.possibleValues)}`);
       const summaryParts = present(v.modelYear, v.make, v.model);
       if (summaryParts.length > 0) {
         lines.push(`**${summaryParts.join(' ')}**${v.trim ? ` ${esc(v.trim)}` : ''}`);
@@ -405,6 +441,10 @@ export const decodeVin = tool('nhtsa_decode_vin', {
         lines.push('**Vehicle details:** Not available');
       }
 
+      if (v.series) lines.push(`**Series:** ${esc(v.series)}`);
+      if (v.series2) lines.push(`**Series 2:** ${esc(v.series2)}`);
+      if (v.bodyCabType) lines.push(`**Cab type:** ${esc(v.bodyCabType)}`);
+      if (v.gvwr) lines.push(`**GVWR:** ${esc(v.gvwr)}`);
       const classification = present(v.bodyClass, v.vehicleType);
       if (classification.length > 0) {
         lines.push(classification.join(' | '));

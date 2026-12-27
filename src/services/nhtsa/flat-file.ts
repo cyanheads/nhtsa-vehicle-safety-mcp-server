@@ -48,8 +48,11 @@ export type BoundedLoad<T> = LoadResult<T> | { kind: 'pending' };
 type LoadResult<T> =
   { kind: 'ready'; value: T; staleNotice?: string } | { kind: 'failed'; error: unknown };
 
-/** Reads one flat file within the load that received it; see {@link FlatFileCache}. */
-export type ReadFlatFile = (url: string, onRow: (row: FlatFileRow) => void) => Promise<void>;
+/** Returns the file's Last-Modified timestamp in UTC, when supplied, after the complete read. */
+export type ReadFlatFile = (
+  url: string,
+  onRow: (row: FlatFileRow) => void,
+) => Promise<string | undefined>;
 
 /** Options for {@link FlatFileCache}. */
 export interface FlatFileCacheOptions<T> {
@@ -66,18 +69,10 @@ export interface FlatFileCacheOptions<T> {
   ttlMs: number;
 }
 
-/** The HTTP client passes Retry-After through as delta-seconds or an HTTP date. */
+/** The HTTP client normalizes both forms of Retry-After to whole seconds. */
 function retryAtMs(error: unknown): number {
-  const now = Date.now();
-  const floor = now + 60_000;
-  const header = error instanceof McpError ? error.data?.retryAfter : undefined;
-  if (typeof header !== 'string') return floor;
-  // Date.parse also accepts signed numbers and ISO dates. HTTP dates start with a weekday.
-  const seconds = /^\d+$/.test(header);
-  if (!seconds && (!/^(Mon|Tue|Wed|Thu|Fri|Sat|Sun)/i.test(header) || !header.includes(':')))
-    return floor;
-  const retry = seconds ? now + Number(header) * 1000 : Date.parse(header);
-  return Number.isFinite(retry) ? Math.max(floor, retry) : floor;
+  const seconds = error instanceof McpError ? error.data?.retryAfter : undefined;
+  return Date.now() + (typeof seconds === 'number' ? Math.max(60, seconds) : 60) * 1000;
 }
 
 /** Keep each caller's error data separate, including when the same failure is replayed. */
@@ -264,10 +259,10 @@ async function readFlatFile(
   onRow: (row: FlatFileRow) => void,
   signal: AbortSignal,
   timeoutMs: number,
-): Promise<void> {
+): Promise<string | undefined> {
   await loadSlot.acquire(signal);
   try {
-    await streamRows(url, onRow, signal, timeoutMs);
+    return await streamRows(url, onRow, signal, timeoutMs);
   } finally {
     loadSlot.release();
   }
@@ -284,7 +279,7 @@ async function streamRows(
   onRow: (row: FlatFileRow) => void,
   signal: AbortSignal,
   timeoutMs: number,
-): Promise<void> {
+): Promise<string | undefined> {
   const fileName = url.slice(url.lastIndexOf('/') + 1);
   const res = await fetchWithTimeout(
     url,
@@ -353,6 +348,13 @@ async function streamRows(
   if (completedEntries === 0) throw unreadable(fileName);
   /** An archive that unzips to nothing is a failed publish, not a dataset with no records. */
   if (rows === 0) throw serviceUnavailable(`NHTSA bulk file ${fileName} holds no rows.`);
+  const header = res.headers.get('Last-Modified');
+  if (!header) return;
+  // Round-trip the HTTP date to reject impossible days and Date.parse's non-HTTP formats.
+  const modified = new Date(header);
+  return Number.isFinite(modified.getTime()) && modified.toUTCString() === header
+    ? modified.toISOString()
+    : undefined;
 }
 
 /** The upstream answered with bytes that do not unzip into a complete entry. */

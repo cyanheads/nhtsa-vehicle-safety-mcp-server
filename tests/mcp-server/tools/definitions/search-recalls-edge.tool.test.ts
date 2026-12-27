@@ -18,12 +18,14 @@ import { firstText, readerText } from '../../../helpers/content.js';
 const mockService = {
   getRecallsByVehicle: vi.fn(),
   getRecallCampaigns: vi.fn(),
+  getRecallCompletionWithin: vi.fn(),
   searchRecallFiles: vi.fn(),
 };
 
 beforeEach(() => {
   vi.mocked(getNhtsaService).mockReturnValue(mockService as any);
   for (const fn of Object.values(mockService)) fn.mockReset();
+  mockService.getRecallCompletionWithin.mockResolvedValue({ kind: 'ready', value: new Map() });
 });
 
 const sampleRecall = {

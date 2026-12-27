@@ -1,10 +1,11 @@
 /**
- * @fileoverview NHTSA_CLAMP_LIMITS parsing at the server configuration boundary.
+ * @fileoverview Parsing page limits and vehicle paging at the server configuration boundary.
  * @module tests/config/server-config
  */
 
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { getServerConfig as initialConfig } from '@/config/server-config.js';
 
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -17,6 +18,29 @@ async function loadConfig(value: string | undefined) {
   const { getServerConfig } = await import('@/config/server-config.js');
   return getServerConfig;
 }
+
+describe('NHTSA_VEHICLE_PAGING', () => {
+  it('enables vehicle paging by default and caches the first parse', () => {
+    vi.stubEnv('NHTSA_VEHICLE_PAGING', undefined);
+    expect(initialConfig().vehiclePaging).toBe(true);
+    vi.stubEnv('NHTSA_VEHICLE_PAGING', 'off');
+    expect(initialConfig().vehiclePaging).toBe(true);
+  });
+
+  it.each([
+    ['false', false],
+    ['true', true],
+    ['0', false],
+    ['', true],
+  ] as const)('parses %j', async (value, expected) => {
+    vi.stubEnv('NHTSA_VEHICLE_PAGING', value);
+    expect((await loadConfig(undefined))().vehiclePaging).toBe(expected);
+  });
+  it('rejects invalid paging settings', async () => {
+    vi.stubEnv('NHTSA_VEHICLE_PAGING', 'maybe');
+    expect(await loadConfig(undefined)).toThrow(/NHTSA_VEHICLE_PAGING/);
+  });
+});
 
 describe('NHTSA_CLAMP_LIMITS', () => {
   it.each(['false', '0', 'no', 'off', 'FALSE', 'Off'])('%j selects strict mode', async (value) => {

@@ -16,6 +16,7 @@ import {
   type PageLimit,
   resolveLimit,
 } from '@/mcp-server/tools/request-cap.js';
+import { investigationsFileModifiedAt } from '@/services/nhtsa/bulk-metadata.js';
 import {
   dateRangeSchema,
   describeDateRange,
@@ -37,7 +38,18 @@ import {
   matchedModels,
 } from '@/services/nhtsa/investigation-match.js';
 import { getNhtsaService } from '@/services/nhtsa/nhtsa-service.js';
-import type { Investigation } from '@/services/nhtsa/types.js';
+import {
+  documentIndex,
+  documentsSchema,
+  formatDocuments,
+} from '@/services/nhtsa/safety-documents.js';
+import {
+  componentMatcher,
+  localText,
+  matchesTerms,
+  queryTerms,
+} from '@/services/nhtsa/search-text.js';
+import type { Investigation, InvestigationVehicle } from '@/services/nhtsa/types.js';
 
 const PAGE = {
   tool: 'nhtsa_search_investigations',
@@ -47,7 +59,7 @@ const PAGE = {
 
 /** The way back to the summaries a search page leaves out of its rows. */
 const SUMMARIES_OMITTED =
-  'Search rows omit summaries: fetch one investigation by nhtsaId for its full summary, or repeat this search with includeSummary: true.';
+  'Search rows omit summaries. To read any that NHTSA supplies, fetch one investigation by nhtsaId or repeat this search with includeSummary: true.';
 
 /**
  * The type codes `investigationType` accepts: every code a loaded record carries, so a new ID
@@ -67,23 +79,27 @@ function unrecognizedTypeNotice(value: string, codes: string[]): string {
   return `investigationType "${value}" is not a recognized investigation type. Accepted codes: ${codes.join(', ')}. Accepted names, matched whole ignoring case: ${names.join(', ')}.`;
 }
 
-function matchesText(investigation: Investigation, text: string): boolean {
-  const lower = text.toLowerCase();
-  return (
-    (investigation.nhtsaId ?? '').toLowerCase().includes(lower) ||
-    (investigation.subject ?? '').toLowerCase().includes(lower) ||
-    (investigation.summary ?? '').toLowerCase().includes(lower)
-  );
-}
-
-function matchesComponent(investigation: Investigation, component: string): boolean {
-  const lower = component.toLowerCase();
-  return (investigation.components ?? []).some((c) => c.toLowerCase().includes(lower));
+/** The independent model and year lists do not describe which model years are covered. */
+function vehicleGroups(rows: InvestigationVehicle[]) {
+  const groups = new Map<string, { make?: string; model?: string; years: Set<number> }>();
+  for (const { make, model, year } of rows) {
+    const key = JSON.stringify([make, model]);
+    let group = groups.get(key);
+    if (!group) {
+      group = { ...(make && { make }), ...(model && { model }), years: new Set() };
+      groups.set(key, group);
+    }
+    if (year !== undefined) group.years.add(year);
+  }
+  const compare = (a = '', b = '') => Number(a > b) - Number(a < b);
+  return [...groups.values()]
+    .sort((a, b) => compare(a.make, b.make) || compare(a.model, b.model))
+    .map(({ years, ...names }) => ({ ...names, years: [...years].sort((a, b) => a - b) }));
 }
 
 export const searchInvestigations = tool('nhtsa_search_investigations', {
   description:
-    "Search NHTSA defect investigations — Preliminary Evaluations (PE), Engineering Analyses (EA), Defect Petitions (DP), Recall Queries (RQ), Audit Queries (AQ), and additional ODI types — newest-opened first. make, model, and modelYear match the investigation's vehicle associations, all on the same association; component matches its affected components. All filters are ANDed. Search rows leave out the full summary unless includeSummary is true. Use nhtsaId to fetch one investigation by its exact ID with its full summary — including the investigationId nhtsa_search_recalls returns for a campaign. recallCampaigns lists the recall campaigns NHTSA links to an investigation; pass any to nhtsa_search_recalls as campaignNumber.",
+    "Search NHTSA defect investigations — Preliminary Evaluations (PE), Engineering Analyses (EA), Defect Petitions (DP), Recall Queries (RQ), Audit Queries (AQ), and additional ODI types — newest-opened first. make, model, and modelYear match the investigation's vehicle associations, all on the same association; component matches its affected components. All filters are ANDed. Search rows leave out the full summary unless includeSummary is true. Use nhtsaId to fetch one investigation and its full summary when available. The exact ID can be the investigationId that nhtsa_search_recalls returns for a campaign. recallCampaigns lists the recall campaigns NHTSA links to an investigation; pass any to nhtsa_search_recalls as campaignNumber.",
   annotations: { readOnlyHint: true },
   inputAliases: { year: 'modelYear' },
   input: z.object({
@@ -91,17 +107,19 @@ export const searchInvestigations = tool('nhtsa_search_investigations', {
       .string()
       .optional()
       .describe(
-        'Exact NHTSA investigation ID (e.g. "EA23003"), case-insensitive. Fetches that one record with its full summary — mutually exclusive with every other filter.',
+        'Exact NHTSA investigation ID (e.g. "EA23003"), case-insensitive. Fetches one record with its full summary when available. Mutually exclusive with every other filter.',
       ),
     query: z
       .string()
       .optional()
-      .describe('Free-text search across investigation ID, subject, and summary.'),
+      .describe(
+        'Match every term in any order across ID, subject and summary, including when summaries are hidden. Each term is a case-insensitive substring of one field. Group phrases in double quotes, e.g. "air bag" Honda.',
+      ),
     make: z
       .string()
       .optional()
       .describe(
-        'Vehicle make on one of the investigation\'s vehicle associations (e.g., "TOYOTA"), matched case-insensitively within the name. With model or modelYear, all must match the same association.',
+        'Vehicle make on one of the investigation\'s vehicle associations (e.g., "TOYOTA"), matched case-insensitively within the name. A whole make also matches across spaces and hyphens. With model or modelYear, all must match the same association.',
       ),
     model: z
       .string()
@@ -144,11 +162,17 @@ export const searchInvestigations = tool('nhtsa_search_investigations', {
       .describe(
         'Inclusive closed-date bounds in calendar-valid YYYY-MM-DD. Active bounds exclude investigations without a usable close date (status "O").',
       ),
+    includeDocuments: z
+      .boolean()
+      .optional()
+      .describe(
+        'With nhtsaId, list NHTSA document links and posting dates. Off by default. Searches return guidance instead.',
+      ),
     includeSummary: z
       .boolean()
       .default(false)
       .describe(
-        "Include each investigation's full summary in search rows. Off by default: rows carry the subject, dates, vehicle associations, and campaign links, and nhtsaId mode always returns the summary. A summary can run several thousand characters, so pair this with a small limit.",
+        'Include available summaries in search rows. Off by default. Rows still show subjects, dates, vehicle associations and campaign links. An nhtsaId lookup includes the summary whenever NHTSA supplies one. A summary can run several thousand characters, so pair this with a small limit.',
       ),
     limit: limitSchema()
       .optional()
@@ -174,6 +198,7 @@ export const searchInvestigations = tool('nhtsa_search_investigations', {
         z
           .object({
             nhtsaId: z.string().optional().describe('NHTSA investigation ID'),
+            documents: documentsSchema.optional(),
             investigationType: z.string().optional().describe('Investigation type code'),
             investigationTypeName: z.string().optional().describe('Investigation type name'),
             status: z
@@ -192,7 +217,25 @@ export const searchInvestigations = tool('nhtsa_search_investigations', {
               .array(z.number())
               .optional()
               .describe(
-                "Model years across all of the investigation's vehicle associations, every make and model, ascending",
+                'Model years across all makes and models, ascending. Look up an nhtsaId for the years belonging to each vehicle.',
+              ),
+            vehicles: z
+              .array(
+                z
+                  .object({
+                    make: z.string().optional().describe('Make as filed.'),
+                    model: z.string().optional().describe('Model as filed.'),
+                    years: z
+                      .array(z.number())
+                      .describe(
+                        'Distinct model years for this make and model, ascending. Empty when no year was supplied.',
+                      ),
+                  })
+                  .describe('One make and model with its associated years.'),
+              )
+              .optional()
+              .describe(
+                'Vehicle associations grouped by make and model on an nhtsaId lookup only.',
               ),
             components: z.array(z.string()).optional().describe('Affected components'),
             manufacturers: z
@@ -204,7 +247,7 @@ export const searchInvestigations = tool('nhtsa_search_investigations', {
               .string()
               .optional()
               .describe(
-                'Investigation summary. Present in nhtsaId mode, and in search rows only with includeSummary: true.',
+                'Summary when supplied by NHTSA. Included on an nhtsaId lookup or in search rows with includeSummary: true.',
               ),
             openDate: z.string().optional().describe('Date investigation opened (YYYY-MM-DD)'),
             closeDate: z
@@ -223,6 +266,7 @@ export const searchInvestigations = tool('nhtsa_search_investigations', {
       .describe('Matching investigations'),
   }),
   enrichment: {
+    investigationsFileModifiedAt,
     effectiveQuery: z
       .string()
       .describe(
@@ -232,10 +276,13 @@ export const searchInvestigations = tool('nhtsa_search_investigations', {
       .string()
       .optional()
       .describe(
-        'Guidance when no investigations match the filters or investigationType is not a recognized type, when the requested page overshoots the result set, when limit was lowered to the page maximum, or when search rows omit summaries. Includes the last successful load time when investigation data is stale.',
+        'Guidance for unmatched filters, unknown investigationType, pages past the end, clamped limits and omitted summaries. Identifies unavailable documents or a document request without an ID. Includes the last successful load time when investigation data is stale.',
       ),
   },
-  enrichmentTrailer: { notice: { render: renderNotice } },
+  enrichmentTrailer: {
+    notice: { render: renderNotice },
+    investigationsFileModifiedAt: { label: 'Investigation file modified' },
+  },
   errors: [
     {
       reason: 'mode_conflict',
@@ -267,15 +314,17 @@ export const searchInvestigations = tool('nhtsa_search_investigations', {
   ],
 
   async handler(input, ctx) {
+    const deadline =
+      input.includeDocuments && input.nhtsaId ? AbortSignal.timeout(45_000) : undefined;
     const svc = getNhtsaService();
     const offset = input.offset ?? 0;
     input = {
       ...input,
       nhtsaId: input.nhtsaId?.trim() || undefined,
-      query: input.query?.trim() || undefined,
-      make: input.make?.trim() || undefined,
-      model: input.model?.trim() || undefined,
-      component: input.component?.trim() || undefined,
+      query: localText(input.query ?? '').trim() || undefined,
+      make: localText(input.make ?? '').trim() || undefined,
+      model: localText(input.model ?? '').trim() || undefined,
+      component: localText(input.component ?? '').trim() || undefined,
       investigationType: input.investigationType?.trim() || undefined,
     };
     const openDateRange = normalizeDateRange(input.openDateRange, 'openDateRange');
@@ -312,7 +361,11 @@ export const searchInvestigations = tool('nhtsa_search_investigations', {
 
     // The service hands the records over newest-opened first; every filter below keeps that order.
     const notices: string[] = [];
-    const loaded = await svc.getInvestigations(ctx.signal, (notice) => notices.push(notice));
+    const loaded = await svc.getInvestigations(
+      ctx.signal,
+      (notice) => notices.push(notice),
+      (modifiedAt) => ctx.enrich({ investigationsFileModifiedAt: modifiedAt }),
+    );
     let investigations = loaded;
 
     if (input.nhtsaId) {
@@ -332,12 +385,14 @@ export const searchInvestigations = tool('nhtsa_search_investigations', {
       investigations = investigations.filter((i) => matchedModels(i, vehicle) !== undefined);
     }
     if (input.component) {
-      const component = input.component;
-      investigations = investigations.filter((i) => matchesComponent(i, component));
+      const matchesComponent = componentMatcher(input.component);
+      investigations = investigations.filter((i) => i.components?.some(matchesComponent));
     }
-    if (input.query) {
-      const query = input.query;
-      investigations = investigations.filter((i) => matchesText(i, query));
+    const terms = input.query ? queryTerms(input.query) : undefined;
+    if (terms) {
+      investigations = investigations.filter((i) =>
+        matchesTerms(terms, i.nhtsaId, i.subject, i.summary),
+      );
     }
 
     investigations = investigations.filter(
@@ -347,7 +402,7 @@ export const searchInvestigations = tool('nhtsa_search_investigations', {
     );
     const totalCount = investigations.length;
     const page = investigations.slice(offset, offset + limit);
-    // nhtsaId mode always carries the summary; search rows carry it only on request.
+    // Only search pages suppress available summaries.
     const omitSummaries = !input.nhtsaId && !input.includeSummary;
 
     ctx.log.info('Investigation search', {
@@ -405,6 +460,18 @@ export const searchInvestigations = tool('nhtsa_search_investigations', {
     } else if (omitSummaries && page.some((i) => i.summary !== undefined)) {
       notices.push(SUMMARIES_OMITTED);
     }
+    if (totalCount === 0 && terms) {
+      if (!terms.length) notices.push('Supply words in query. Quotation marks alone cannot match.');
+      else if (terms.length > 1) notices.push('Try fewer terms in query.');
+    }
+    let documents: z.infer<typeof documentsSchema> | undefined;
+    if (input.includeDocuments && !input.nhtsaId) {
+      notices.push('Use includeDocuments with nhtsaId to list documents for one investigation.');
+    } else if (deadline && input.nhtsaId && page.length) {
+      const id = input.nhtsaId.toUpperCase();
+      documents = (await documentIndex('investigations', id, ctx.signal, deadline)).get(id);
+      if (!documents) notices.push(`NHTSA documents could not be loaded for ${id}.`);
+    }
     if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
 
     return {
@@ -414,6 +481,7 @@ export const searchInvestigations = tool('nhtsa_search_investigations', {
       limit,
       investigations: page.map((i) => ({
         nhtsaId: i.nhtsaId,
+        ...(documents && { documents }),
         investigationType: i.investigationType,
         investigationTypeName: i.investigationType
           ? investigationTypeName(i.investigationType)
@@ -423,6 +491,7 @@ export const searchInvestigations = tool('nhtsa_search_investigations', {
         makes: i.makes && i.makes.length > 0 ? i.makes : undefined,
         models: i.models && i.models.length > 0 ? i.models : undefined,
         years: i.years && i.years.length > 0 ? i.years : undefined,
+        ...(input.nhtsaId && { vehicles: vehicleGroups(i.vehicles) }),
         components: i.components && i.components.length > 0 ? i.components : undefined,
         manufacturers: i.manufacturers,
         subject: i.subject,
@@ -465,6 +534,15 @@ export const searchInvestigations = tool('nhtsa_search_investigations', {
       if (i.makes && i.makes.length > 0) lines.push(`**Makes:** ${list(i.makes, '; ')}`);
       if (i.models && i.models.length > 0) lines.push(`**Models:** ${list(i.models, '; ')}`);
       if (i.years && i.years.length > 0) lines.push(`**Years:** ${i.years.join(', ')}`);
+      if (i.vehicles) {
+        lines.push(`**Vehicles (${i.vehicles.length}):**`);
+        for (const { make, model, years } of i.vehicles) {
+          const name = [make, model].filter(Boolean).join(' ') || 'Unknown vehicle';
+          lines.push(
+            `- ${escapeMarkdownInline(name)} — ${years.length ? years.join(', ') : 'year unknown'}`,
+          );
+        }
+      }
       if (i.components && i.components.length > 0)
         lines.push(`**Components:** ${list(i.components, '; ')}`);
       if (i.manufacturers && i.manufacturers.length > 0)
@@ -474,6 +552,7 @@ export const searchInvestigations = tool('nhtsa_search_investigations', {
       if (i.recallCampaigns && i.recallCampaigns.length > 0)
         lines.push(`**Recall Campaigns:** ${list(i.recallCampaigns, ', ')}`);
       if (i.summary) lines.push(`\n${escapeMarkdownInline(i.summary)}`);
+      if (i.documents) lines.push(...formatDocuments(i.documents));
       lines.push('');
     }
 
