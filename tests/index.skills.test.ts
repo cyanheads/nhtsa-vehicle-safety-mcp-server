@@ -8,6 +8,8 @@
  */
 
 import { readFileSync } from 'node:fs';
+// Load the framework after the hoisted environment, leaving server startup to the suite.
+import '@cyanheads/mcp-ts-core';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 /** Clear of the server's 3010 default and the session-mode test's port. Repeated below. */

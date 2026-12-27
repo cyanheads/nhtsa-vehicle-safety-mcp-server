@@ -7,6 +7,8 @@
  * @module tests/index.http-session
  */
 
+// Load the framework after the hoisted environment, leaving server startup to the suite.
+import '@cyanheads/mcp-ts-core';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 /**

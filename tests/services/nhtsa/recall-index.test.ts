@@ -72,7 +72,10 @@ function rcl(row: RclRow): string {
 
 /** A 200 response streaming a ZIP of `text` in 16 KB chunks, as a network body arrives. */
 function zipResponse(name: string, text: string): Response {
-  const zipped = zipSync({ [name]: [encoder.encode(text), { level: 1 }] });
+  return streamZip(zipSync({ [name]: [encoder.encode(text), { level: 1 }] }));
+}
+
+function streamZip(zipped: Uint8Array): Response {
   let offset = 0;
   return new Response(
     new ReadableStream<Uint8Array>({
@@ -650,7 +653,34 @@ describe('recall file loading (#37)', () => {
     expect(mockFetch.mock.calls.map(([url]) => url)).toEqual([INV_URL, POST_URL, PRE_URL]);
   });
 
-  it('retains memory in proportion to the kept fields, not the decompressed files (#54)', async () => {
+  /** Build the archive before measuring the loader so compression cannot affect either GC sample. */
+  function postArchive(text: string) {
+    const bytes = encoder.encode(text);
+    const zipped = zipSync({ 'FLAT_RCL_POST_2010.txt': [bytes, { level: 1 }] });
+    return { zipped, textBytes: bytes.length };
+  }
+
+  async function measureIndex(zipped: Uint8Array, query: RecallSearch) {
+    let warmup = true;
+    mockFetch.mockImplementation(async (input: string) => {
+      if (input === PRE_URL) return zipResponse('FLAT_RCL_PRE_2010.txt', `${PRE_FILLER}\r\n`);
+      if (input !== POST_URL) throw new Error('unmocked fetch');
+      return warmup
+        ? zipResponse('FLAT_RCL_POST_2010.txt', `${rcl({ campaign: '25V000001' })}\r\n`)
+        : streamZip(zipped);
+    });
+    // Initialize once-per-process loader state with a tiny index before the baseline GC.
+    await new NhtsaService().searchRecallFiles({ ...everything, limit: 1 });
+    forceGc();
+    const before = process.memoryUsage().heapUsed;
+    warmup = false;
+    const svc = new NhtsaService();
+    const page = await svc.searchRecallFiles(query);
+    forceGc();
+    return { svc, page, retained: process.memoryUsage().heapUsed - before };
+  }
+
+  function repeatedTextFixture() {
     const campaignCount = 128;
     const rowsPerCampaign = 32;
     const summaryChars = 4000;
@@ -683,32 +713,21 @@ describe('recall file loading (#37)', () => {
         );
       }
     }
-    const text = `${lines.join('\r\n')}\r\n`;
-    const textBytes = encoder.encode(text).length;
-    lines.length = 0;
-    let post = `${rcl({ campaign: '25V000001' })}\r\n`;
-    mockFetch.mockImplementation(async (input: string) => {
-      if (new URL(input).hostname !== HOST) throw new Error('unmocked fetch');
-      return input === POST_URL
-        ? zipResponse('FLAT_RCL_POST_2010.txt', post)
-        : zipResponse('FLAT_RCL_PRE_2010.txt', `${PRE_FILLER}\r\n`);
-    });
-    /**
-     * A small load first, so state the loader creates once per process stays out of the
-     * measure; a large one could stay reachable through a stale stack slot and hide the next.
-     */
-    await new NhtsaService().searchRecallFiles({ ...everything, limit: 1 });
-    forceGc();
-    const before = process.memoryUsage().heapUsed;
-    post = text;
+    return {
+      ...postArchive(`${lines.join('\r\n')}\r\n`),
+      campaignCount,
+      rowsPerCampaign,
+      notesChars,
+    };
+  }
 
-    const svc = new NhtsaService();
-    const page = await svc.searchRecallFiles({
+  const repeated = repeatedTextFixture();
+  it('retains memory in proportion to the kept fields, not the decompressed files (#54)', async () => {
+    const { zipped, textBytes, campaignCount, rowsPerCampaign, notesChars } = repeated;
+    const { svc, page, retained } = await measureIndex(zipped, {
       ...everything,
       model: `MODEL ${campaignCount - 1}-${rowsPerCampaign - 1}`,
     });
-    forceGc();
-    const retained = process.memoryUsage().heapUsed - before;
 
     expect(page.totalCount).toBe(1);
     expect(page.recalls[0]!.component).toBe('PART 0 | PART 1 | PART 2 | PART 3');
@@ -718,7 +737,7 @@ describe('recall file loading (#37)', () => {
     expect(svc).toBeInstanceOf(NhtsaService);
   });
 
-  it('keeps no decoded line alive through the campaign fields it keeps (#54)', async () => {
+  function wideRowFixture() {
     const campaignCount = 2048;
     /**
      * One row per campaign, its bulk in MFR_COMP_DESC, which the index never reads. The index
@@ -731,24 +750,13 @@ describe('recall file loading (#37)', () => {
     const text = `${Array.from({ length: campaignCount }, (_, c) =>
       rcl({ campaign: `25V${String(c).padStart(6, '0')}`, mfrCompDesc, notes }),
     ).join('\r\n')}\r\n`;
-    const textBytes = encoder.encode(text).length;
-    let post = `${rcl({ campaign: '25V000001' })}\r\n`;
-    mockFetch.mockImplementation(async (input: string) => {
-      if (new URL(input).hostname !== HOST) throw new Error('unmocked fetch');
-      return input === POST_URL
-        ? zipResponse('FLAT_RCL_POST_2010.txt', post)
-        : zipResponse('FLAT_RCL_PRE_2010.txt', `${PRE_FILLER}\r\n`);
-    });
-    // A small load first, as in the test above.
-    await new NhtsaService().searchRecallFiles({ ...everything, limit: 1 });
-    forceGc();
-    const before = process.memoryUsage().heapUsed;
-    post = text;
+    return { ...postArchive(text), campaignCount, notes };
+  }
 
-    const svc = new NhtsaService();
-    const page = await svc.searchRecallFiles({ ...everything, limit: 1 });
-    forceGc();
-    const retained = process.memoryUsage().heapUsed - before;
+  const wide = wideRowFixture();
+  it('keeps no decoded line alive through the campaign fields it keeps (#54)', async () => {
+    const { zipped, textBytes, campaignCount, notes } = wide;
+    const { svc, page, retained } = await measureIndex(zipped, { ...everything, limit: 1 });
 
     expect(page.totalCount).toBe(campaignCount);
     expect(page.recalls[0]!.notes).toBe(notes);
