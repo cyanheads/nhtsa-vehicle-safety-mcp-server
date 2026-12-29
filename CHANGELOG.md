@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.14.0](changelog/0.14.x/0.14.0.md) — 2026-12-29 · ⚠️ Breaking
+
+Search automated-driving and driver-assistance crash reports, and get fuller vehicle records: NCAP safety concerns, bulletins from every variant, listed-open investigations, recall text search and incident-date complaint filters.
+
 ## [0.13.0](changelog/0.13.x/0.13.0.md) — 2026-12-27
 
 Search manufacturer service bulletins by vehicle, check recall repair counts and filter owner complaints by narrative or outcome.

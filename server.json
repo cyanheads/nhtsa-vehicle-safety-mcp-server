@@ -6,7 +6,7 @@
     "url": "https://github.com/cyanheads/nhtsa-vehicle-safety-mcp-server",
     "source": "github"
   },
-  "version": "0.13.0",
+  "version": "0.14.0",
   "remotes": [
     {
       "type": "streamable-http",
@@ -19,7 +19,7 @@
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@cyanheads/nhtsa-vehicle-safety-mcp-server",
       "runtimeHint": "npx",
-      "version": "0.13.0",
+      "version": "0.14.0",
       "environmentVariables": [
         {
           "name": "NHTSA_VEHICLE_PAGING",
@@ -52,7 +52,7 @@
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@cyanheads/nhtsa-vehicle-safety-mcp-server",
       "runtimeHint": "npx",
-      "version": "0.13.0",
+      "version": "0.14.0",
       "environmentVariables": [
         {
           "name": "MCP_TRANSPORT_TYPE",

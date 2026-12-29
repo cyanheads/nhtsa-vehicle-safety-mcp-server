@@ -1,6 +1,6 @@
 {
   "name": "nhtsa-vehicle-safety-mcp-server",
-  "version": "0.13.0",
+  "version": "0.14.0",
   "description": "Decode VINs and search recalls, bulletins, complaints, crash reports, NCAP ratings and investigations via MCP. STDIO or Streamable HTTP.",
   "author": {
     "name": "cyanheads",
