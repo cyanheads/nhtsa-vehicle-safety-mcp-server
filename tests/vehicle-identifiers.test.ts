@@ -10,6 +10,7 @@ import { getSafetyRatings } from '@/mcp-server/tools/definitions/get-safety-rati
 import { getVehicleSafety } from '@/mcp-server/tools/definitions/get-vehicle-safety.tool.js';
 import { initNhtsaService } from '@/services/nhtsa/nhtsa-service.js';
 import { readerText } from './helpers/content.js';
+import { investigationList } from './helpers/investigation-list.js';
 
 beforeEach(() => initNhtsaService());
 afterEach(() => vi.unstubAllGlobals());
@@ -18,6 +19,7 @@ it.each(['MX‑5/ MIATA', 'MX-5/ MIATA'])('reaches NCAP through both tools for %
   const paths: string[] = [];
   vi.stubGlobal('fetch', async (url: string) => {
     const { pathname } = new URL(url);
+    if (pathname === '/investigations') return investigationList('PE12345');
     if (pathname.includes('FLAT_INV'))
       return new Response(
         zipSync({ 'i.txt': new TextEncoder().encode('PE12345\tA\tB\t2008\tBRAKES\tABC') }),
@@ -66,6 +68,77 @@ it.each(['.', '..', '../MX-5', 'MX-5/./Miata', 'MX-5/..'])(
     expect(fetch).not.toHaveBeenCalled();
   },
 );
+
+const yearRejection = 'ERROR: Invalid Year Submitted – Pre-1981 Year Decode Attempt';
+
+it.each([
+  { vin: '1Z37L4S*', modelYear: 1974 },
+  { vin: '1Z37L4S*,1974', modelYear: 2003 },
+])('reports an explicit VPIC refusal for %j', async (args) => {
+  vi.stubGlobal('fetch', async (url: string) => {
+    expect(new URL(url).searchParams.get('modelyear')).toBe('1974');
+    return Response.json({ Message: yearRejection, Results: [] });
+  });
+  const result = await runToolContract(decodeVin, args);
+  expect(result.structuredContent).toMatchObject({
+    vehicles: [{ vin: '1Z37L4S*', modelYear: '1974', errorText: yearRejection }],
+    notice: expect.stringMatching(/1 VIN.*VPIC warnings/),
+  });
+  expect(result.structuredContent).not.toHaveProperty('vehicles.0.errorCode');
+  const text = readerText(result.content);
+  for (const field of ['1Z37L4S*', '1974', yearRejection, 'VPIC warnings'])
+    expect(text).toContain(field);
+  expect(text).not.toContain('decoded with');
+});
+
+it('keeps batch year refusals separate from valid decodes and code 12', async () => {
+  vi.stubGlobal('fetch', async () =>
+    Response.json({
+      Results: [
+        { VIN: '1Z37L4S*', ModelYear: '1980', ErrorCode: yearRejection, ErrorText: '' },
+        {
+          VIN: '1HGCM82633A004352',
+          ModelYear: '2003',
+          ErrorCode: '0',
+          ErrorText: '0 - VIN decoded clean.',
+        },
+        {
+          VIN: '1Z37L4S*',
+          ModelYear: '1981',
+          ErrorCode: '6,8,12',
+          ErrorText: '12 - Model Year Warning',
+        },
+      ],
+    }),
+  );
+  const result = await runToolContract(decodeVin, {
+    vin: ['1Z37L4S*', '1HGCM82633A004352,2003', '1Z37L4S*,1981'],
+    modelYear: 1980,
+  });
+  expect(result.structuredContent).toMatchObject({
+    vehicles: [
+      { vin: '1Z37L4S*', modelYear: '1980', errorText: yearRejection },
+      { errorCode: '0', modelYear: '2003' },
+      { errorCode: '6,8,12', modelYear: '1981' },
+    ],
+    notice: expect.stringMatching(/2 VINs.*VPIC warnings/),
+  });
+  expect(result.structuredContent).not.toHaveProperty('vehicles.0.errorCode');
+  const text = readerText(result.content);
+  for (const field of [yearRejection, '1980', 'VIN decoded clean.', '6,8,12', '2 VINs'])
+    expect(text).toContain(field);
+});
+
+it('keeps empty successful responses empty and omits a zero year', async () => {
+  vi.stubGlobal('fetch', async (url: string) => {
+    expect(new URL(url).searchParams.has('modelyear')).toBe(false);
+    return Response.json({ Message: 'Results returned successfully.', Results: [] });
+  });
+  const result = await runToolContract(decodeVin, { vin: '1Z37L4S*', modelYear: 0 });
+  expect(result.structuredContent).toMatchObject({ vehicles: [] });
+  expect(result.structuredContent).not.toHaveProperty('notice');
+  expect(readerText(result.content)).toContain('No VIN decode results.');
+});
 
 const truck = {
   VIN: '3GCUKRECXEG100001',

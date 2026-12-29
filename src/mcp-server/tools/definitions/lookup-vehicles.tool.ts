@@ -17,8 +17,14 @@ import {
 } from '@/mcp-server/tools/request-cap.js';
 import { recallFilesModifiedAt, renderRecallDates } from '@/services/nhtsa/bulk-metadata.js';
 import { formatText, outOfBoundsMessage, renderNotice } from '@/services/nhtsa/format.js';
+import {
+  lookupMake,
+  lookupMakeModels,
+  makeQuery,
+  uncheckedMakeNotice,
+} from '@/services/nhtsa/make-lookup.js';
 import { getNhtsaService, MANUFACTURER_RESULT_CAP } from '@/services/nhtsa/nhtsa-service.js';
-import { localText, requestText } from '@/services/nhtsa/search-text.js';
+import { localText, makeKey, requestText } from '@/services/nhtsa/search-text.js';
 import {
   DATASET_MODEL_LISTS,
   type DatasetModel,
@@ -74,7 +80,7 @@ export const lookupVehicles = tool('nhtsa_lookup_vehicles', {
       .string()
       .optional()
       .describe(
-        'Make name. Required for "models", "vehicle_types", and "dataset_models"; optional for "makes", which then returns the makes whose name contains it ("mercedes" finds MERCEDES-BENZ). VPIC matches partial names in "models" and "vehicle_types"; "dataset_models" takes the full make name (e.g., "Chevrolet").',
+        'Required for "models" and "vehicle_types" (partial names accepted) and "dataset_models" (whole names only). An empty "models" or "vehicle_types" list tries one space/hyphen alternate, and "dataset_models" reads both spellings. For "makes", optional substring ("mercedes" finds MERCEDES-BENZ) or whole name ignoring spaces and hyphens.',
       ),
     modelYear: z
       .number()
@@ -185,19 +191,21 @@ export const lookupVehicles = tool('nhtsa_lookup_vehicles', {
       .array(z.enum(DATASET_MODEL_LISTS))
       .optional()
       .describe(
-        'Lists "dataset_models" could not load, so no entry carries their tag; absent when every list loaded. Only "recalls" can be missing: its files load in the background, and any other list failing fails the call.',
+        'Lists "dataset_models" could not load, so no entry carries their tag; absent when every list loaded. Only "recalls" can be missing: its files load in the background, and any other list failing under the requested make fails the call.',
       ),
   }),
   enrichment: {
     recallFilesModifiedAt,
     effectiveQuery: z
       .string()
-      .describe('The operation with key args, e.g. "models make=Toyota year=2020".'),
+      .describe(
+        'Operation and filters, including any alternate make by source that matched or added names.',
+      ),
     notice: z
       .string()
       .optional()
       .describe(
-        'Guidance when the result set is empty, the page is out of bounds, limit was lowered to the page maximum, or a "dataset_models" list did not load. Includes the last successful load time when the recall list is stale.',
+        'Guidance when the result set is empty, the page is out of bounds, limit was lowered to the page maximum, a "dataset_models" list did not load, or an alternate make spelling could not be read. Includes the last successful load time when the recall list is stale.',
       ),
     truncated: z
       .boolean()
@@ -273,10 +281,17 @@ export const lookupVehicles = tool('nhtsa_lookup_vehicles', {
     /**
      * The call's notices in reading order: the clamp disclosure, then the empty or out-of-range
      * page. `notice` is last-wins, so each branch joins these into one. `empty` is omitted where
-     * an empty result needs no recovery.
+     * an empty result needs no recovery. `unchecked` is a VPIC make spelling that failed.
      */
-    const pageNotices = (totalCount: number, returned: number, empty?: string): string[] => {
+    const pageNotices = (
+      totalCount: number,
+      returned: number,
+      empty?: string,
+      unchecked?: string,
+    ): string[] => {
       const notices: string[] = [];
+      const uncheckedMake = uncheckedMakeNotice({ vpic: unchecked });
+      if (uncheckedMake) notices.push(uncheckedMake);
       const clamped = limitClampNotice(pageLimit, { offset, returned, totalCount });
       if (clamped) notices.push(clamped);
       if (totalCount === 0) {
@@ -289,14 +304,15 @@ export const lookupVehicles = tool('nhtsa_lookup_vehicles', {
 
     switch (input.operation) {
       case 'makes': {
-        /**
-         * VPIC has no make search, so `make` filters the full list it already returns: a name
-         * containing the filter matches, both uppercased as `dataset_models` compares make names.
-         */
+        // Folding a substring would make IC match AMERI-CAMP.
         const makes = await svc.getAllMakes(ctx.signal);
         const filter = input.make && localText(input.make).toUpperCase();
+        const key = filter && makeKey(filter);
         const all = filter
-          ? makes.filter((m) => localText(m.makeName).toUpperCase().includes(filter))
+          ? makes.filter(
+              (m) =>
+                localText(m.makeName).toUpperCase().includes(filter) || makeKey(m.makeName) === key,
+            )
           : makes;
         const slice = all.slice(offset, offset + limit);
         ctx.log.info('VPIC makes lookup', {
@@ -328,7 +344,14 @@ export const lookupVehicles = tool('nhtsa_lookup_vehicles', {
         if (!input.make) {
           throw ctx.fail('missing_operation_arg', '"make" is required for the "models" operation.');
         }
-        const all = await svc.getModels(input.make, input.modelYear, ctx.signal);
+        const signal = AbortSignal.any([ctx.signal, AbortSignal.timeout(45_000)]);
+        const {
+          rows: all,
+          alternate,
+          unchecked,
+        } = await lookupMake(input.make, signal, (make, bound) =>
+          svc.getModels(make, input.modelYear, bound),
+        );
         const slice = all.slice(offset, offset + limit);
         ctx.log.info('VPIC models lookup', {
           make: input.make,
@@ -339,7 +362,9 @@ export const lookupVehicles = tool('nhtsa_lookup_vehicles', {
           limit,
         });
         const yearPart = input.modelYear ? ` year=${input.modelYear}` : '';
-        ctx.enrich({ effectiveQuery: `models make=${input.make}${yearPart}` });
+        ctx.enrich({
+          effectiveQuery: makeQuery(`models make=${input.make}${yearPart}`, { vpic: alternate }),
+        });
         const notices = pageNotices(
           all.length,
           slice.length,
@@ -347,6 +372,7 @@ export const lookupVehicles = tool('nhtsa_lookup_vehicles', {
             `models for make "${input.make}"${input.modelYear ? ` for model year ${input.modelYear}` : ''}`,
             VERIFY_MAKE,
           ),
+          unchecked,
         );
         if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
         return {
@@ -366,7 +392,12 @@ export const lookupVehicles = tool('nhtsa_lookup_vehicles', {
             '"make" is required for the "vehicle_types" operation.',
           );
         }
-        const all = await svc.getVehicleTypes(input.make, ctx.signal);
+        const signal = AbortSignal.any([ctx.signal, AbortSignal.timeout(45_000)]);
+        const {
+          rows: all,
+          alternate,
+          unchecked,
+        } = await lookupMake(input.make, signal, (make, bound) => svc.getVehicleTypes(make, bound));
         const slice = all.slice(offset, offset + limit);
         ctx.log.info('VPIC vehicle types lookup', {
           make: input.make,
@@ -375,11 +406,14 @@ export const lookupVehicles = tool('nhtsa_lookup_vehicles', {
           offset,
           limit,
         });
-        ctx.enrich({ effectiveQuery: `vehicle_types make=${input.make}` });
+        ctx.enrich({
+          effectiveQuery: makeQuery(`vehicle_types make=${input.make}`, { vpic: alternate }),
+        });
         const notices = pageNotices(
           all.length,
           slice.length,
           emptyMessage(`vehicle types for make "${input.make}"`, VERIFY_MAKE),
+          unchecked,
         );
         if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
         return {
@@ -453,24 +487,40 @@ export const lookupVehicles = tool('nhtsa_lookup_vehicles', {
           );
         }
         /**
-         * An API list that fails to load fails the call, since a missing tag would read as "not
-         * listed", and aborts the call's other waits with its own error as the reason, so the
+         * An API list that fails to load under the typed make fails the call, since a missing tag
+         * would read as "not listed". A failed alternate spelling is disclosed instead. A failure
+         * also aborts the call's other waits with its own error as the reason, so the
          * call fails with that error whichever wait rejects first. The recall list is
          * best-effort: the service bounds its wait on the shared recall-file load, and a load
          * still running or failed then leaves its tag out, disclosed in `unavailableLists`. A
          * caller abort rejects every wait, the recall one included, and fails the call.
          */
         const failed = new AbortController();
-        const signal = AbortSignal.any([ctx.signal, failed.signal]);
+        const signal = AbortSignal.any([ctx.signal, failed.signal, AbortSignal.timeout(45_000)]);
         const load = <T>(request: Promise<T>) =>
           request.catch((error: unknown) => {
             failed.abort(error);
             throw error;
           });
+        const key = makeKey(make);
         const [products, ncap, vpic, recalls] = await Promise.all([
-          load(svc.getProductModels(make, modelYear, signal)),
-          load(svc.getSafetyRatingModels(modelYear, make, signal)),
-          load(svc.getModels(make, modelYear, signal)),
+          load(
+            lookupMakeModels(make, signal, (name, bound) =>
+              svc.getProductModels(name, modelYear, bound),
+            ),
+          ),
+          load(
+            lookupMakeModels(make, signal, (name, bound) =>
+              svc.getSafetyRatingModels(modelYear, name, bound),
+            ),
+          ),
+          // VPIC also returns partial matches. Only the requested make can supply this tag.
+          load(
+            lookupMakeModels(make, signal, async (name, bound) => {
+              const models = await svc.getModels(name, modelYear, bound);
+              return models.filter((m) => makeKey(m.makeName) === key).map((m) => m.modelName);
+            }),
+          ),
           svc.getRecallModelNames(make, modelYear, signal),
         ]);
         if (recalls.kind === 'failed') {
@@ -480,38 +530,43 @@ export const lookupVehicles = tool('nhtsa_lookup_vehicles', {
             error: String(recalls.error),
           });
         }
-        /**
-         * VPIC matches make names partially ("Smart" also returns SMART TRAILERS, INC.), so keep
-         * only the requested make's models, as the other lists hold.
-         */
-        const makeKey = localText(make).toUpperCase();
         const all = mergeDatasetModels({
-          products,
-          ncap,
-          vpic: vpic
-            .filter((m) => localText(m.makeName).toUpperCase() === makeKey)
-            .map((m) => m.modelName),
+          products: products.rows,
+          ncap: ncap.rows,
+          vpic: vpic.rows,
           recalls: recalls.kind === 'ready' ? recalls.value : [],
         });
         const slice = all.slice(offset, offset + limit);
         ctx.log.info('Dataset model names lookup', {
           make,
           modelYear,
-          products: products.length,
-          ncap: ncap.length,
-          vpic: vpic.length,
+          products: products.rows.length,
+          ncap: ncap.rows.length,
+          vpic: vpic.rows.length,
           recalls: recalls.kind === 'ready' ? recalls.value.length : recalls.kind,
           totalCount: all.length,
           returned: slice.length,
           offset,
           limit,
         });
-        ctx.enrich({ effectiveQuery: `dataset_models make=${make} year=${modelYear}` });
+        ctx.enrich({
+          effectiveQuery: makeQuery(`dataset_models make=${make} year=${modelYear}`, {
+            products: products.alternate,
+            ncap: ncap.alternate,
+            vpic: vpic.alternate,
+          }),
+        });
         const notices = pageNotices(
           all.length,
           slice.length,
           `No model names found for make "${make}" in model year ${modelYear}. ${VERIFY_MAKE}`,
         );
+        const uncheckedMake = uncheckedMakeNotice({
+          products: products.unchecked,
+          ncap: ncap.unchecked,
+          vpic: vpic.unchecked,
+        });
+        if (uncheckedMake) notices.push(uncheckedMake);
         if (recalls.kind === 'ready' && recalls.recallFilesModifiedAt)
           ctx.enrich({ recallFilesModifiedAt: recalls.recallFilesModifiedAt });
         if (recalls.kind === 'ready' && recalls.staleNotice) notices.push(recalls.staleNotice);

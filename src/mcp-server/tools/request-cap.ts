@@ -1,5 +1,5 @@
 /**
- * @fileoverview Caps on how much one call takes on: a `limit` page size or a VIN batch. An
+ * @fileoverview Caps on row pages, document pages and VIN batches. An
  * over-cap request is clamped to its cap and disclosed with a notice, one log line, and one
  * counter increment. With clamping turned off it comes back rejected, for the handler to throw
  * its declared reason. The advertised schemas read no configuration, so `tools/list` is the
@@ -12,7 +12,7 @@ import { ATTR_MCP_TOOL_NAME, createCounter } from '@cyanheads/mcp-ts-core/utils'
 import { getServerConfig } from '@/config/server-config.js';
 
 /** A capped input, named as the caller sends it. A bounded set, so safe as a metric attribute. */
-export type CappedInput = 'limit' | 'vin';
+export type CappedInput = 'limit' | 'documentLimit' | 'vin';
 
 /** What holding a caller's count to its cap decided. */
 export type CapOutcome =
@@ -41,13 +41,14 @@ const clamps = createCounter(
  * clamp. `multipleOf(1)` advertises the whole-number rule; the refinement catches what it lets
  * through (`1.0000000000000002`) without adding a second message to a value already failed.
  */
-export function limitSchema() {
+export function limitSchema(input: 'limit' | 'documentLimit' = 'limit') {
+  const message = `${input} must be a whole number`;
   return z
     .number()
-    .multipleOf(1, 'limit must be a whole number')
+    .multipleOf(1, message)
     .min(1)
     .refine(Number.isInteger, {
-      message: 'limit must be a whole number',
+      message,
       when: ({ issues }) => issues.length === 0,
     });
 }

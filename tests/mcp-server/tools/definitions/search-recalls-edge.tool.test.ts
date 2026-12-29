@@ -114,8 +114,8 @@ describe('searchRecalls — format', () => {
           potentialUnitsAffected: 5000,
           investigationId: 'EA23003',
           affectedVehicles: [
-            { make: 'TOYOTA', model: 'CAMRY', modelYear: 2020 },
-            { make: 'TOYOTA', model: 'AVALON', modelYear: 2021 },
+            { make: 'TOYOTA', model: 'CAMRY', modelYears: [2020] },
+            { make: 'TOYOTA', model: 'AVALON', modelYears: [2021] },
           ],
         },
       ],
@@ -225,9 +225,9 @@ describe('searchRecalls — upstream text renders as itself in content[] (#59)',
         potentialUnitsAffected: 5000,
         investigationId: hostile.investigationId,
         affectedVehicles: [
-          { make: hostile.make, model: hostile.model, modelYear: 2022 },
+          { make: hostile.make, model: hostile.model, modelYears: [2022] },
           // No model year: the make opens the list item.
-          { make: hostile.make, model: hostile.model },
+          { make: hostile.make, model: hostile.model, modelYears: [] },
         ],
       },
     ]);

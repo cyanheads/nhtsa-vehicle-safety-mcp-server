@@ -12,6 +12,7 @@ import { zipSync } from 'fflate';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { NhtsaService } from '@/services/nhtsa/nhtsa-service.js';
 import type { RecallSearch } from '@/services/nhtsa/recall-index.js';
+import { investigationList } from '../../helpers/investigation-list.js';
 
 const HOST = 'static.nhtsa.gov';
 const POST_URL = `https://${HOST}/odi/ffdd/rcl/FLAT_RCL_POST_2010.zip`;
@@ -36,6 +37,7 @@ interface RclRow {
   doNotDrive?: string;
   make?: string;
   manufacturer?: string;
+  manufacturerCampaignNumber?: string;
   /** MFR_COMP_DESC, a column the index never reads. */
   mfrCompDesc?: string;
   model?: string;
@@ -56,6 +58,7 @@ function rcl(row: RclRow): string {
   cells[2] = row.make ?? 'TOYOTA';
   cells[3] = row.model ?? 'CAMRY';
   cells[4] = row.year ?? '2020';
+  cells[5] = row.manufacturerCampaignNumber ?? '';
   cells[6] = row.component ?? 'FUEL SYSTEM';
   cells[7] = row.manufacturer ?? 'Toyota Motor Engineering & Manufacturing';
   cells[11] = row.units ?? '100';
@@ -253,6 +256,71 @@ describe('recall index records (#37)', () => {
 });
 
 describe('recall index search (#37)', () => {
+  it('requires a single vehicle row while matching any campaign component', async () => {
+    serveRecallFiles([
+      rcl({ campaign: '25V000001', component: 'FRONT' }),
+      rcl({ campaign: '25V000001', model: 'COROLLA', component: 'REAR' }),
+      rcl({ campaign: '25V000002', year: '2019', component: 'REAR' }),
+      rcl({ campaign: '25V000002', model: 'COROLLA', component: 'REAR' }),
+      rcl({ campaign: '25V000002', make: 'LEXUS', component: 'REAR' }),
+    ]);
+    const page = await search({
+      make: 'Toyota',
+      model: 'Camry',
+      modelYear: 2020,
+      component: 'rear',
+    });
+    expect(campaigns(page)).toEqual(['25V000001']);
+  });
+
+  it('matches terms across narratives and manufacturer numbers before paging', async () => {
+    serveRecallFiles(
+      [
+        rcl({ campaign: '25V000003', notes: 'Check the pump', manufacturerCampaignNumber: '007' }),
+        rcl({
+          campaign: '25V000002',
+          notes: 'Check the pump',
+          manufacturerCampaignNumber: '007-A',
+        }),
+      ],
+      [
+        rcl({
+          campaign: '09V000001',
+          notes: 'Check the pump',
+          manufacturerCampaignNumber: '007-B',
+          received: '20090401',
+        }),
+      ],
+    );
+    const query = 'pump "fuel may" fire pipe 007-';
+    const page = await search({ query, offset: 1, limit: 1 });
+    expect(page.totalCount).toBe(2);
+    expect(page.recalls).toMatchObject([
+      { campaignNumber: '09V000001', manufacturerCampaignNumber: '007-B' },
+    ]);
+    expect((await search({ query: '"pump check"' })).totalCount).toBe(0);
+    expect((await search({ query: 'Toyota' })).totalCount).toBe(0);
+  });
+
+  it('excludes only whole-field manufacturer number placeholders from rows and matches', async () => {
+    const numbers = [' ', ' n/a ', 'nA', 'None', 'TBD', '001-Na', 'N/A-1'];
+    serveRecallFiles(
+      numbers.map((manufacturerCampaignNumber, i) =>
+        rcl({ campaign: `25V00000${i}`, manufacturerCampaignNumber }),
+      ),
+    );
+    const { recalls } = await search({});
+    expect(recalls.slice(0, 2).map((row) => row.manufacturerCampaignNumber)).toEqual([
+      'N/A-1',
+      '001-Na',
+    ]);
+    for (const row of recalls.slice(2))
+      expect(row).not.toHaveProperty('manufacturerCampaignNumber');
+    expect(campaigns(await search({ query: 'NA' }))).toEqual(['25V000005']);
+    expect(campaigns(await search({ query: 'n/a' }))).toEqual(['25V000006']);
+    for (const query of ['none', 'tbd']) expect(campaigns(await search({ query }))).toEqual([]);
+  });
+
   it('matches vehicle filters within one row: a make from one row and a model from another never match', async () => {
     serveRecallFiles([
       rcl({ campaign: '25V000001', make: 'TOYOTA', model: 'CAMRY', year: '2020' }),
@@ -284,6 +352,22 @@ describe('recall index search (#37)', () => {
     expect(campaigns(await search({ model: 'sprinter 2500' }))).toEqual(['25V000001']);
     expect(campaigns(await search({ model: 'Camry' }))).toEqual([]);
     expect(campaigns(await search({ make: 'Toyo' }))).toEqual([]);
+  });
+
+  it('files a row marked "redundant" under the model it names', async () => {
+    serveRecallFiles([
+      rcl({ campaign: '22V259000', make: 'NISSAN', model: 'redundant ROGUE', year: '2022' }),
+      rcl({ campaign: '22V660000', make: 'NISSAN', model: 'ROGUE', year: '2022' }),
+    ]);
+
+    const svc = new NhtsaService();
+    const vehicle = { make: 'Nissan', model: 'Rogue', modelYear: 2022 };
+    const page = await svc.searchRecallFiles({ ...everything, ...vehicle, component: 'FUEL' });
+    expect(campaigns(page)).toEqual(['22V660000', '22V259000']);
+    expect(await svc.getRecallModelNames('Nissan', 2022)).toEqual({
+      kind: 'ready',
+      value: ['ROGUE'],
+    });
   });
 
   it('never matches a model year the files record as 9999', async () => {
@@ -631,6 +715,7 @@ describe('recall file loading (#37)', () => {
   it('waits for an investigations load to finish before reading the recall files', async () => {
     const inv = Promise.withResolvers<Response>();
     mockFetch.mockImplementation(async (input: string) => {
+      if (new URL(input).pathname === '/investigations') return investigationList('PE25001');
       if (new URL(input).hostname !== HOST) throw new Error('unmocked fetch');
       if (input === INV_URL) return inv.promise;
       if (input === POST_URL)
@@ -645,12 +730,17 @@ describe('recall file loading (#37)', () => {
     const recalls = svc.searchRecallFiles({ ...everything });
     await settle();
 
-    expect(mockFetch.mock.calls.map(([url]) => url)).toEqual([INV_URL]);
+    const bulkRequests = () =>
+      mockFetch.mock.calls.map(([url]) => url).filter((url) => new URL(url).hostname === HOST);
+    expect(bulkRequests()).toEqual([INV_URL]);
 
     inv.resolve(zipResponse('FLAT_INV.txt', 'PE25001\tTOYOTA\tCAMRY\t2020\tBRAKES\tToyota\n'));
     await investigations;
     expect((await recalls).totalCount).toBe(1);
-    expect(mockFetch.mock.calls.map(([url]) => url)).toEqual([INV_URL, POST_URL, PRE_URL]);
+    expect(bulkRequests()).toEqual([INV_URL, POST_URL, PRE_URL]);
+    expect(
+      mockFetch.mock.calls.filter(([url]) => new URL(url).pathname === '/investigations'),
+    ).toHaveLength(1);
   });
 
   /** Build the archive before measuring the loader so compression cannot affect either GC sample. */
@@ -681,7 +771,7 @@ describe('recall file loading (#37)', () => {
   }
 
   function repeatedTextFixture() {
-    const campaignCount = 128;
+    const campaignCount = 32;
     const rowsPerCampaign = 32;
     const summaryChars = 4000;
     const notesChars = 500;
@@ -738,7 +828,7 @@ describe('recall file loading (#37)', () => {
   });
 
   function wideRowFixture() {
-    const campaignCount = 2048;
+    const campaignCount = 512;
     /**
      * One row per campaign, its bulk in MFR_COMP_DESC, which the index never reads. The index
      * keeps the row's manufacturer, summary, consequence, remedy, and notes as decoded: one

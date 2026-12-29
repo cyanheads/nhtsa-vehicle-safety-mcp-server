@@ -10,11 +10,13 @@ import { searchInvestigations } from '@/mcp-server/tools/definitions/search-inve
 import { searchRecalls } from '@/mcp-server/tools/definitions/search-recalls.tool.js';
 import { initNhtsaService } from '@/services/nhtsa/nhtsa-service.js';
 import { readerText } from './helpers/content.js';
+import { investigationList } from './helpers/investigation-list.js';
 
 const archive = (data: string) =>
   new Response(zipSync({ 'records.txt': new TextEncoder().encode(data) }));
 const api = vi.fn(async (url: string) => {
   const path = new URL(url).pathname;
+  if (path === '/investigations') return investigationList('EA22002', 'PE23001');
   if (path.includes('FLAT_INV'))
     return archive(
       [
@@ -75,7 +77,9 @@ it('folds quotes in local comparisons only and retains source names', async () =
   expect(result.structuredContent).toMatchObject({ makes: [{ makeName: 'Hug’s Marine' }] });
   expect(readerText(result.content)).toContain('Hug’s Marine');
   await runToolContract(lookupVehicles, { operation: 'models', make: 'Hug’s\u00a0Marine' });
-  expect(decodeURIComponent(api.mock.calls.at(-1)![0])).toContain('Hug’s Marine');
+  expect(decodeURIComponent(api.mock.calls[1]![0])).toContain('Hug’s Marine');
+  expect(decodeURIComponent(api.mock.calls[2]![0])).toContain('Hug’s-Marine');
+  expect(api).toHaveBeenCalledTimes(3);
 });
 
 it('combines phrases, fields, associations and component filters even without summary output', async () => {

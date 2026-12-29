@@ -23,7 +23,7 @@ export function componentMatcher(component: string): (name: string) => boolean {
   return (name) => localText(name).toLowerCase().includes(filter);
 }
 
-/** Only whole makes in the bulk files admit absent separators. */
+/** Only whole makes admit absent separators, never models or substrings. */
 export function makeKey(value: string): string {
   const name = localText(value).toUpperCase();
   return name.replaceAll(/[- ]/g, '') || name;

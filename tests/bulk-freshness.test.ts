@@ -11,6 +11,7 @@ import { searchInvestigations } from '@/mcp-server/tools/definitions/search-inve
 import { searchRecalls } from '@/mcp-server/tools/definitions/search-recalls.tool.js';
 import { initNhtsaService } from '@/services/nhtsa/nhtsa-service.js';
 import { readerText } from './helpers/content.js';
+import { investigationList } from './helpers/investigation-list.js';
 
 afterEach(() => {
   vi.useRealTimers();
@@ -32,11 +33,11 @@ it('keeps stale sources available and discloses their age alongside empty-result
       headers: { 'Last-Modified': new Date(`${year}-01-${day}T00:00:00Z`).toUTCString() },
     });
   });
-  vi.stubGlobal('fetch', async (url: string) =>
-    String(url).includes('FLAT_')
-      ? bulk(url)
-      : Response.json({ Count: 0, Results: [], results: [] }),
-  );
+  vi.stubGlobal('fetch', async (url: string) => {
+    if (new URL(url).pathname === '/investigations') return investigationList('PE25001');
+    if (url.includes('FLAT_')) return bulk(url);
+    return Response.json({ Count: 0, Results: [], results: [] });
+  });
   const vehicle = { make: 'Toyota', model: 'Camry', modelYear: 2020 };
   const direct = () =>
     Promise.all([

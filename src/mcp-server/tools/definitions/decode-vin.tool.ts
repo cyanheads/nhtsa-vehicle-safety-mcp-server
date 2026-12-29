@@ -143,7 +143,10 @@ const decodedVinSchema = z
     vin: z.string().describe('The decoded VIN, echoed back from the request'),
     make: z.string().optional().describe('Vehicle manufacturer when provided by VPIC'),
     model: z.string().optional().describe('Vehicle model when provided by VPIC'),
-    modelYear: z.string().optional().describe('Model year when provided by VPIC'),
+    modelYear: z
+      .string()
+      .optional()
+      .describe('Model year from VPIC, or the requested year when VPIC refused it.'),
     bodyClass: z.string().optional().describe('Body class (e.g., "Sedan/Saloon", "SUV")'),
     vehicleType: z.string().optional().describe('Vehicle type (e.g., "PASSENGER CAR")'),
     driveType: z.string().optional().describe('Drive type (e.g., "FWD", "AWD")'),
@@ -271,7 +274,7 @@ export const decodeVin = tool('nhtsa_decode_vin', {
       .int()
       .optional()
       .describe(
-        'Model year, a whole number, for every VIN without its own ,YYYY. Helps resolve ambiguity for pre-1980 or partial VINs.',
+        'Whole model year for VINs without their own ,YYYY. VPIC accepts 1981 and later. Omit the year or use 0 to decode what the VIN characters show, including partial VINs.',
       ),
   }),
   output: z.object({
@@ -384,13 +387,14 @@ export const decodeVin = tool('nhtsa_decode_vin', {
     const warnings = vehicles.filter(
       (v) =>
         (v.errorCode != null && v.errorCode !== '0') ||
+        (v.errorCode == null && v.errorText?.startsWith('ERROR:')) ||
         v.additionalErrorText ||
         v.suggestedVin ||
         v.possibleValues,
     );
     if (warnings.length > 0) {
       notices.push(
-        `${warnings.length} VIN${warnings.length === 1 ? '' : 's'} decoded with VPIC warnings — check errorCode/errorText per vehicle for decode quality.`,
+        `${warnings.length} VIN${warnings.length === 1 ? '' : 's'} with VPIC warnings — check errorCode and errorText for each vehicle.`,
       );
       const advice = new Set(
         warnings.flatMap((v) => (v.additionalErrorText ? [v.additionalErrorText] : [])),

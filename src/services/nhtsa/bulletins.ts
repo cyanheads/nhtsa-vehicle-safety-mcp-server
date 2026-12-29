@@ -4,6 +4,7 @@
  */
 import { z } from '@cyanheads/mcp-ts-core';
 import { serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
+import { groupProductYears } from './product-years.js';
 import {
   documentsSchema,
   readDocuments,
@@ -16,10 +17,9 @@ const vehicleSchema = z
   .object({
     make: z.string().optional().describe('Product make as filed.'),
     model: z.string().optional().describe('Product model as filed.'),
-    modelYear: z
-      .string()
-      .optional()
-      .describe('Product year as filed, including nonnumeric values.'),
+    years: z
+      .array(z.string().describe('Product year as filed, including nonnumeric values.'))
+      .describe('Distinct years in ascending order. Empty when no year was reported.'),
     type: z.string().optional().describe('NHTSA product type.'),
     manufacturer: z.string().optional().describe('Reporting manufacturer.'),
   })
@@ -46,7 +46,9 @@ export const bulletinSchema = z
     vehicles: z
       .array(vehicleSchema)
       .optional()
-      .describe('All products listed for this bulletin, including every vehicle year.'),
+      .describe(
+        'Covered products grouped by make, model, type and manufacturer, including every reported year.',
+      ),
   })
   .describe('A manufacturer communication filed with NHTSA.');
 
@@ -84,12 +86,58 @@ function normalize(record: z.infer<typeof communication>): z.infer<typeof bullet
   };
 }
 
-/** One vehicle variant contains the model's list. ID lookups use a different nested response. */
+const variantSchema = z.object({
+  vehicleId: z.int().nullish(),
+  manufacturerCommunicationsCount: z.int().nonnegative().nullish(),
+  safetyIssues: z.object({ manufacturerCommunications: z.array(communication) }),
+});
+
+/** Variant lists overlap. NHTSA can report a page-sized total and no next URL even on page one. */
+async function vehicleBulletins(
+  params: URLSearchParams,
+  signal: AbortSignal,
+  deadline: AbortSignal,
+) {
+  const pageSize = 50;
+  const variants = new Set<number>();
+  const bulletins = new Map<number, z.infer<typeof bulletinSchema>>();
+  params.set('max', String(pageSize));
+  for (let offset = 0; ; offset += pageSize) {
+    params.set('offset', String(offset));
+    const raw = await safetyData('vehicles/byYmmt', params, signal, deadline);
+    const rows = safetyResults(raw, variantSchema);
+    for (const { vehicleId, manufacturerCommunicationsCount: count, safetyIssues } of rows) {
+      const records = safetyIssues.manufacturerCommunications;
+      if (count != null && count !== records.length)
+        throw serviceUnavailable(
+          'NHTSA returned an incomplete bulletin list. Retry the vehicle search.',
+        );
+      if (vehicleId != null) {
+        if (variants.has(vehicleId))
+          throw serviceUnavailable(
+            'NHTSA repeated a vehicle variant while listing bulletins. Retry the vehicle search.',
+          );
+        variants.add(vehicleId);
+      }
+      for (const record of records) {
+        if (!bulletins.has(record.nhtsaIdNumber))
+          bulletins.set(record.nhtsaIdNumber, normalize(record));
+      }
+    }
+    if (rows.length < pageSize) return [...bulletins.values()];
+    if (rows.every((row) => row.vehicleId == null))
+      throw serviceUnavailable(
+        'NHTSA omitted the variant IDs needed to page through bulletins. Retry the vehicle search.',
+      );
+  }
+}
+
+/** ID lookups use a different nested response from the vehicle search. */
 export async function getBulletins(
   input: { make: string; model: string; modelYear: number } | { nhtsaId: number },
   signal: AbortSignal,
+  deadline = AbortSignal.timeout(45_000),
 ): Promise<z.infer<typeof bulletinSchema>[]> {
-  const deadline = AbortSignal.timeout(45_000);
   if ('nhtsaId' in input) {
     const params = new URLSearchParams({
       nhtsaId: String(input.nhtsaId),
@@ -108,13 +156,20 @@ export async function getBulletins(
     const vehicles =
       products &&
       (record.associatedProductsCount == null || products.length === record.associatedProductsCount)
-        ? products.map((product) => ({
-            type: product.type || undefined,
-            make: product.productMake || undefined,
-            model: product.productModel || undefined,
-            modelYear: product.productYear || undefined,
-            manufacturer: product.manufacturer || undefined,
-          }))
+        ? groupProductYears(
+            products.map((product) => ({
+              product: {
+                type: product.type || undefined,
+                make: product.productMake || undefined,
+                model: product.productModel || undefined,
+                manufacturer: product.manufacturer || undefined,
+              },
+              year:
+                product.productYear?.trim() === '9999'
+                  ? undefined
+                  : product.productYear?.trim() || undefined,
+            })),
+          )
         : undefined;
     const documents = readDocuments(record);
     return [
@@ -127,22 +182,6 @@ export async function getBulletins(
     modelYear: String(input.modelYear),
     data: 'manufacturercommunications',
     productDetail: 'all',
-    max: '1',
   });
-  const raw = await safetyData('vehicles/byYmmt', params, signal, deadline);
-  const rows = safetyResults(
-    raw,
-    z.object({
-      manufacturerCommunicationsCount: z.int().nonnegative().nullish(),
-      safetyIssues: z.object({ manufacturerCommunications: z.array(communication) }),
-    }),
-  );
-  return rows.flatMap(({ manufacturerCommunicationsCount: count, safetyIssues }) => {
-    const records = safetyIssues.manufacturerCommunications;
-    if (count != null && count !== records.length)
-      throw serviceUnavailable(
-        'NHTSA returned an incomplete bulletin list. Retry the vehicle search.',
-      );
-    return records.map(normalize);
-  });
+  return vehicleBulletins(params, signal, deadline);
 }

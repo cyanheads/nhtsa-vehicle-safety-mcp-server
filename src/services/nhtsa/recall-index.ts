@@ -1,7 +1,7 @@
 /**
  * @fileoverview In-memory index of NHTSA's recall flat files (FLAT_RCL_POST_2010 and
  * FLAT_RCL_PRE_2010): one record per campaign, grouped from the files' rows by campaign number
- * and searched by make, model, model year, and received date, newest first, plus the model names
+ * and searched by vehicle, campaign text, component, advisory and received date, plus the model names
  * the files list for a make and model year.
  * @module services/nhtsa/recall-index
  */
@@ -9,7 +9,7 @@
 import type { DateRange } from './date-range.js';
 import type { FlatFileRow, ReadFlatFile } from './flat-file.js';
 import { recallText } from './recall-text.js';
-import { componentMatcher, localText, makeKey } from './search-text.js';
+import { componentMatcher, localText, makeKey, matchesTerms, queryTerms } from './search-text.js';
 import type { IndexedRecall } from './types.js';
 
 /**
@@ -21,6 +21,7 @@ const FIELD = {
   make: 2,
   model: 3,
   modelYear: 4,
+  manufacturerCampaignNumber: 5,
   component: 6,
   manufacturer: 7,
   potentialUnitsAffected: 11,
@@ -35,6 +36,8 @@ const FIELD = {
 
 /** YEARTXT for a model year that is unknown or does not apply. */
 const MODEL_YEAR_NOT_APPLICABLE = '9999';
+
+const NUMBER_PLACEHOLDERS = new Set(['N/A', 'NA', 'NONE', 'TBD']);
 
 /** Joins a campaign's distinct component descriptions into one `component` value. */
 const COMPONENT_SEPARATOR = ' | ';
@@ -68,6 +71,8 @@ export interface RecallSearch {
   model?: string | undefined;
   modelYear?: number | undefined;
   offset: number;
+  /** Terms and quoted phrases across campaign text and the manufacturer's campaign number. */
+  query?: string | undefined;
 }
 
 /** UTC Last-Modified times from the two archives that supplied this index. */
@@ -135,6 +140,7 @@ export class RecallIndex {
     const make = query.make && makeKey(query.make);
     const model = query.model && localText(query.model).toUpperCase();
     const matchesComponent = query.component && componentMatcher(query.component);
+    const terms = query.query && queryTerms(query.query);
     const { modelYear, offset, limit } = query;
     const after = query.dateRange?.after;
     const before = query.dateRange?.before;
@@ -153,6 +159,18 @@ export class RecallIndex {
       if (query.advisory === 'park_outside' && !recall.parkOutSide) continue;
       if (byVehicle && !vehicles.some(matchesVehicle)) continue;
       if (matchesComponent && !components.some(matchesComponent)) continue;
+      if (
+        terms &&
+        !matchesTerms(
+          terms,
+          recall.manufacturerCampaignNumber,
+          recall.summary,
+          recall.consequence,
+          recall.remedy,
+          recall.notes,
+        )
+      )
+        continue;
       if (totalCount >= offset && recalls.length < limit) recalls.push(recall);
       totalCount++;
     }
@@ -236,7 +254,8 @@ class RecallIndexBuilder {
   /** The row's vehicle, or undefined when it names no make, model, or usable model year. */
   private vehicleKey(row: FlatFileRow): VehicleKey | undefined {
     const make = this.name(makeKey(row.field(FIELD.make)));
-    const model = this.name(row.field(FIELD.model));
+    // The files mark some rows "redundant ROGUE". NHTSA's own lookups list them under ROGUE.
+    const model = this.name(row.field(FIELD.model).replace(/^redundant\s+/i, ''));
     const yearText = row.field(FIELD.modelYear);
     const modelYear =
       /^\d{4}$/.test(yearText) && yearText !== MODEL_YEAR_NOT_APPLICABLE
@@ -262,6 +281,7 @@ function campaignFields(row: FlatFileRow, campaignNumber: string): IndexedRecall
   const reportReceivedDate = isoDate(row.field(FIELD.receivedDate));
   if (!reportReceivedDate) return;
   const units = row.field(FIELD.potentialUnitsAffected);
+  const manufacturerCampaignNumber = row.field(FIELD.manufacturerCampaignNumber);
   const summary = recallText(row.field(FIELD.summary));
   const consequence = recallText(row.field(FIELD.consequence));
   const remedy = recallText(row.field(FIELD.remedy));
@@ -271,6 +291,10 @@ function campaignFields(row: FlatFileRow, campaignNumber: string): IndexedRecall
   return {
     campaignNumber,
     manufacturer: row.field(FIELD.manufacturer),
+    ...(manufacturerCampaignNumber &&
+    !NUMBER_PLACEHOLDERS.has(manufacturerCampaignNumber.toUpperCase())
+      ? { manufacturerCampaignNumber }
+      : {}),
     reportReceivedDate,
     ...(/^\d+$/.test(units) ? { potentialUnitsAffected: Number(units) } : {}),
     ...(summary ? { summary } : {}),

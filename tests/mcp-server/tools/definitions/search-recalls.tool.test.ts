@@ -205,7 +205,7 @@ describe('searchRecalls', () => {
         remedy: 'Replace.',
         receivedDate: '2020-11-12',
         potentialUnitsAffected: 5000,
-        affectedVehicles: [{ make: 'TOYOTA', model: 'CAMRY', modelYear: 2020 }],
+        affectedVehicles: [{ make: 'TOYOTA', model: 'CAMRY', modelYears: [2020] }],
         parkIt: false,
         parkOutSide: true,
         overTheAirUpdate: false,
@@ -223,9 +223,9 @@ describe('searchRecalls', () => {
 
   it('surfaces the full affected-vehicle list and the linked investigation for a campaign', async () => {
     const affectedVehicles = [
-      { make: 'HONDA', model: 'CIVIC', modelYear: 2022 },
-      { make: 'HONDA', model: 'CR-V', modelYear: 2023 },
-      { make: 'ACURA', model: 'INTEGRA', modelYear: 2024 },
+      { make: 'ACURA', model: 'INTEGRA', modelYears: [2024] },
+      { make: 'HONDA', model: 'CIVIC', modelYears: [2021, 2022] },
+      { make: 'HONDA', model: 'CR-V', modelYears: [2023] },
     ];
     mockService.getRecallCampaigns.mockResolvedValue([
       {
@@ -254,7 +254,7 @@ describe('searchRecalls', () => {
     expect(parsed.recalls[0]!.investigationId).toBe('EA23003');
 
     const text = firstText(searchRecalls.format!(parsed));
-    expect(text).toContain('2022 HONDA CIVIC');
+    expect(text).toContain('2021, 2022 HONDA CIVIC');
     expect(text).toContain('2024 ACURA INTEGRA');
     expect(text).toContain('EA23003');
   });
@@ -435,7 +435,7 @@ describe('searchRecalls', () => {
           remedy: 'Replace.',
           reportReceivedDate: '2024-10-03',
           potentialUnitsAffected: 1000,
-          affectedVehicles: [{ make: 'HONDA', model: 'CIVIC', modelYear: 2022 }],
+          affectedVehicles: [{ make: 'HONDA', model: 'CIVIC', modelYears: [2022] }],
           parkIt: false,
           parkOutSide: false,
           overTheAirUpdate: true,
@@ -629,6 +629,7 @@ describe('searchRecalls — broad search (#37)', () => {
     { includeSummary: true },
     { dateRange: { after: ' ', before: '' } },
     { make: '  ', model: '' },
+    { query: '  ' },
   ])(
     'fails %j with missing_required_combo naming the broad filters, before upstream work',
     async (args) => {
@@ -639,10 +640,10 @@ describe('searchRecalls — broad search (#37)', () => {
       expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
       expect(error.data.reason).toBe('missing_required_combo');
       expect(error.data.recovery?.hint).toBe(
-        'Provide a campaignNumber, or at least one of make, model, modelYear, component, advisory, or a dateRange bound; make, model, and modelYear together look up one vehicle.',
+        'Provide a campaignNumber, or at least one of make, model, modelYear, component, advisory, query, or a dateRange bound.',
       );
       expect(readerText(result.content)).toContain(
-        'at least one of make, model, modelYear, component, advisory, or a dateRange bound',
+        'at least one of make, model, modelYear, component, advisory, query, or a dateRange bound',
       );
       expectNoUpstreamWork();
     },
@@ -671,6 +672,36 @@ describe('searchRecalls — broad search (#37)', () => {
     expect(readerText(result.content)).toContain('Drop limit and offset');
     expectNoUpstreamWork();
   });
+
+  it.each([{ query: 'fuel' }, { advisory: 'park_outside' }, { component: 'engine' }] as const)(
+    'pages a filtered vehicle with vehicle paging disabled for %j',
+    async (filter) => {
+      serverConfig.vehiclePaging = false;
+      mockService.searchRecallFiles.mockResolvedValue({ recalls: [], totalCount: 0 });
+      const args = {
+        make: 'Toyota',
+        model: 'Camry',
+        modelYear: 2020,
+        limit: 2,
+        offset: 1,
+        ...filter,
+      };
+      const result = await runToolContract(searchRecalls, args);
+      expect(mockService.searchRecallFiles).toHaveBeenCalledWith(
+        expect.objectContaining(args),
+        expect.anything(),
+        expect.any(Function),
+      );
+      expect(mockService.getRecallsByVehicle).not.toHaveBeenCalled();
+      expect(result.structuredContent).toMatchObject({
+        totalCount: 0,
+        returned: 0,
+        limit: 2,
+        offset: 1,
+      });
+      expect(readerText(result.content)).toContain('dataset_models');
+    },
+  );
 
   it('applies strict limits to a paged vehicle before fetching', async () => {
     serverConfig.clampLimits = false;
@@ -1170,13 +1201,12 @@ describe('searchRecalls — campaign numbers through the campaignNumber endpoint
     vi.unstubAllGlobals();
   });
 
-  const villager = (modelYear: number) => ({ make: 'MERCURY', model: 'VILLAGER', modelYear });
   const ventHoseRecall = {
     component: 'FUEL SYSTEM, GASOLINE:STORAGE:TANK ASSEMBLY',
     summary: 'Cracks have developed in the fuel tank vent hose.',
     consequence: 'Fuel leakage in the presence of an ignition source can result in a fire.',
     remedy: 'Dealers will replace the vent hose.',
-    affectedVehicles: [villager(1993), villager(1994)],
+    affectedVehicles: [{ make: 'MERCURY', model: 'VILLAGER', modelYears: [1993, 1994] }],
     investigationId: 'EA00015',
     parkIt: false,
     parkOutSide: false,
@@ -1214,9 +1244,9 @@ describe('searchRecalls — campaign numbers through the campaignNumber endpoint
           reportReceivedDate: '2020-11-04',
           potentialUnitsAffected: 1_525_742,
           affectedVehicles: [
-            { make: 'TOYOTA', model: 'SIENNA', modelYear: 2020 },
-            { make: 'LEXUS', model: 'RX350', modelYear: 2017 },
-            { make: 'LEXUS', model: 'GS300', modelYear: 2019 },
+            { make: 'LEXUS', model: 'GS300', modelYears: [2019] },
+            { make: 'LEXUS', model: 'RX350', modelYears: [2017] },
+            { make: 'TOYOTA', model: 'SIENNA', modelYears: [2020] },
           ],
           parkIt: false,
           parkOutSide: false,
@@ -1236,9 +1266,9 @@ describe('searchRecalls — campaign numbers through the campaignNumber endpoint
         'Manufacturer: Toyota Motor Engineering & Manufacturing',
         'Advisories: Do not drive: no | Park outside: no | Over-the-air update: no',
         'Affected Vehicles (3):',
-        '2020 TOYOTA SIENNA',
-        '2017 LEXUS RX350',
         '2019 LEXUS GS300',
+        '2017 LEXUS RX350',
+        '2020 TOYOTA SIENNA',
         'The low-pressure fuel pump inside the fuel tank may fail.',
         'Consequence: If the fuel pump fails, the engine can stall while driving.',
         'Remedy: Dealers will replace the fuel pump assembly, free of charge.',

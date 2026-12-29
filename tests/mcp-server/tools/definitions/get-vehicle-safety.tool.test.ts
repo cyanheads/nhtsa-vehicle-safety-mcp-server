@@ -12,12 +12,18 @@ vi.mock('@/services/nhtsa/nhtsa-service.js', () => ({
   initNhtsaService: vi.fn(),
 }));
 
+// HTTP-level fixtures in rating-details.test.ts exercise the supplemental lookup.
+vi.mock('@/services/nhtsa/rating-details.js', () => ({
+  supplementRatings: async (ratings: unknown[]) => ({ ratings }),
+}));
+
 import { zipSync } from 'fflate';
 import { getVehicleSafety } from '@/mcp-server/tools/definitions/get-vehicle-safety.tool.js';
 import { searchInvestigations } from '@/mcp-server/tools/definitions/search-investigations.tool.js';
 import { getNhtsaService } from '@/services/nhtsa/nhtsa-service.js';
 import type { Investigation } from '@/services/nhtsa/types.js';
 import { firstText, readerText } from '../../../helpers/content.js';
+import { investigationList } from '../../../helpers/investigation-list.js';
 
 const mockService = {
   getSafetyRatingVariants: vi.fn(),
@@ -1229,6 +1235,7 @@ describe('getVehicleSafety — recall text NHTSA sends as null (#55, #56)', () =
       if (hostname === 'static.nhtsa.gov' && pathname.endsWith('/FLAT_INV.zip')) {
         return flatInvZip([flatInvLine('PE20001', 'DODGE', 'DART', '2016', '20200301')]);
       }
+      if (pathname === '/investigations') return investigationList('PE20001');
       if (hostname !== 'api.nhtsa.gov') throw new Error('unmocked fetch');
       if (pathname === '/recalls/recallsByVehicle') {
         return Response.json({
@@ -1326,6 +1333,7 @@ describe('getVehicleSafety — investigations through the flat-file loader (#64)
       if (hostname === 'static.nhtsa.gov' && pathname.endsWith('/FLAT_INV.zip')) {
         return flatInvZip(lines);
       }
+      if (pathname === '/investigations') return new Response(null, { status: 404 });
       if (hostname !== 'api.nhtsa.gov') throw new Error('unmocked fetch');
       if (pathname === '/recalls/recallsByVehicle') {
         return Response.json({ Count: 0, Message: 'Results returned successfully', results: [] });
@@ -1369,6 +1377,7 @@ describe('getVehicleSafety — investigations through the flat-file loader (#64)
       ],
     });
     for (const result of [composite, search]) {
+      expect(readerText(result.content)).toContain('open list');
       expect(result.structuredContent).toMatchObject({
         investigations: [
           {

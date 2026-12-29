@@ -7,12 +7,14 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { zipSync } from 'fflate';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import * as config from '@/config/server-config.js';
 import { searchBulletins } from '@/mcp-server/tools/definitions/search-bulletins.tool.js';
 import { searchInvestigations } from '@/mcp-server/tools/definitions/search-investigations.tool.js';
 import { searchRecalls } from '@/mcp-server/tools/definitions/search-recalls.tool.js';
 import { initNhtsaService } from '@/services/nhtsa/nhtsa-service.js';
 import { documentIndex } from '@/services/nhtsa/safety-documents.js';
 import { readerText } from '../../../helpers/content.js';
+import { investigationList } from '../../../helpers/investigation-list.js';
 
 const nhtsaId = 'PE22011';
 const url = 'https://static.nhtsa.gov/odi/1.pdf';
@@ -25,6 +27,7 @@ const docs = [
 let detail: unknown;
 const row = 'PE22011\tHONDA\tCR-V\t2018\tENGINE\tHonda\t20221201\t\t\tTest\tSummary';
 const upstream = vi.fn(async (url: string) => {
+  if (new URL(url).pathname === '/investigations') return investigationList(nhtsaId);
   if (url.endsWith('FLAT_INV.zip')) {
     return new Response(zipSync({ 'FLAT_INV.txt': new TextEncoder().encode(row) }));
   }
@@ -47,7 +50,263 @@ beforeEach(() => {
   initNhtsaService();
   vi.stubGlobal('fetch', upstream.mockClear());
 });
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+const lookup = { nhtsaId, includeDocuments: true };
+function investigationDocuments(associatedDocuments: unknown[]) {
+  detail = { results: [{ investigations: [{ nhtsaActionNumber: nhtsaId, associatedDocuments }] }] };
+}
+
+it('folds separators for the exact ID and its document request', async () => {
+  investigationDocuments([]);
+  const r = await runToolContract(searchInvestigations, {
+    ...lookup,
+    nhtsaId: ' PE\t22‐‑‒–—―−- 011',
+  });
+  expect(r.structuredContent).toMatchObject({
+    effectiveQuery: 'nhtsaId="PE22011"',
+    investigations: [{ documents: [], documentTotal: 0, documentCount: 0 }],
+  });
+  expect(readerText(r.content)).toContain('None listed');
+  expect(upstream.mock.calls.at(-1)?.[0]).toContain('nhtsaId=PE22011');
+});
+
+it('normalizes both requests and pages each matching full campaign independently', async () => {
+  detail = {
+    results: [
+      {
+        recalls: [
+          { nhtsaCampaignNumber: '00V419001', associatedDocuments: docs },
+          { nhtsaCampaignNumber: '00V419002', associatedDocuments: docs.slice(0, 2) },
+        ],
+      },
+    ],
+  };
+  const r = await runToolContract(searchRecalls, {
+    campaignNumber: '00V–\u00a0419',
+    includeDocuments: true,
+    documentLimit: 1,
+    documentOffset: 1,
+  });
+  expect(r.structuredContent).toMatchObject({
+    effectiveQuery: '00V419',
+    recalls: [
+      { documentTotal: 3, documentCount: 3, documents: [{ postedDate: '2025-10-01' }] },
+      { documentTotal: 2, documentCount: 2, documents: [{ title: 'other' }] },
+    ],
+    notice: expect.stringMatching(/00V419001.*documentOffset=2/),
+  });
+  const text = readerText(r.content);
+  expect(text).toContain('reports are unavailable');
+  expect(text).toContain('documentOffset=2');
+  expect(text).toContain('other');
+  expect(text).not.toContain('2026-02-05');
+  expect(upstream.mock.calls.map(([u]) => new URL(u).search)).toEqual(
+    expect.arrayContaining(['?campaignNumber=00V419', '?nhtsaId=00V419']),
+  );
+});
+
+it('filters across title and file name before paging, leaving repeated titles in date order', async () => {
+  investigationDocuments(docs.map((d) => ({ ...d, fileName: 'INRD-11.pdf' })));
+  const r = await runToolContract(searchInvestigations, {
+    ...lookup,
+    documentQuery: 'inrd “Recall *report*”',
+    documentLimit: 1,
+  });
+  expect(r.structuredContent).toMatchObject({
+    investigations: [
+      { documentTotal: 3, documentCount: 2, documents: [{ title, postedDate: '2026-02-05' }] },
+    ],
+    notice: expect.stringContaining('documentOffset=1'),
+  });
+  const text = readerText(r.content);
+  expect(text).toContain('2 matched of 3 listed');
+  expect(text).toContain('documentOffset=1');
+  expect(text).toContain(title);
+  expect(text).not.toContain('2025-10-01');
+});
+
+it.each([
+  [{ documentQuery: '"report Recall"' }, 0, 'No documents matched'],
+  [{ documentQuery: '""' }, 0, 'No documents matched'],
+  [{ documentQuery: '  ', documentOffset: 3 }, 3, 'past the end'],
+] as const)(
+  'distinguishes an empty page %j from an empty list',
+  async (args, documentCount, message) => {
+    investigationDocuments(docs);
+    const r = await runToolContract(searchInvestigations, { ...lookup, ...args });
+    expect(r.structuredContent).toMatchObject({
+      investigations: [{ documentTotal: 3, documentCount, documents: [] }],
+      notice: expect.stringContaining(message),
+    });
+    expect(readerText(r.content)).toContain(message);
+    expect(readerText(r.content)).not.toContain('None listed');
+  },
+);
+
+it('pages at 100 by default and clamps once with a continuation at 5000', async () => {
+  investigationDocuments(Array.from({ length: 5001 }, () => ({ summary: 'Report', url })));
+  for (const [documentLimit, length] of [
+    [undefined, 100],
+    [5001, 5000],
+  ] as const) {
+    const r = await runToolContract(searchInvestigations, { ...lookup, documentLimit });
+    expect(r.structuredContent).toMatchObject({
+      investigations: [
+        {
+          documentTotal: 5001,
+          documentCount: 5001,
+          documents: expect.objectContaining({ length }),
+        },
+      ],
+      notice: expect.stringContaining(`documentOffset=${length}`),
+    });
+    const text = readerText(r.content);
+    expect(text.split('Report')).toHaveLength(length + 1);
+    expect(text.includes('documentLimit 5001')).toBe(Boolean(documentLimit));
+  }
+});
+
+it('rejects strict over-cap pages with document recovery before either base request', async () => {
+  vi.spyOn(config, 'getServerConfig').mockReturnValue({
+    ...config.getServerConfig(),
+    clampLimits: false,
+  });
+  for (const r of [
+    await runToolContract(searchInvestigations, { ...lookup, documentLimit: 5001 }),
+    await runToolContract(searchRecalls, {
+      campaignNumber: '00V419',
+      includeDocuments: true,
+      documentLimit: 5001,
+    }),
+  ]) {
+    expect(r.structuredContent).toMatchObject({
+      error: {
+        data: {
+          reason: 'limit_too_large',
+          recovery: { hint: expect.stringContaining('documentOffset') },
+        },
+      },
+    });
+    expect(readerText(r.content)).toContain('documentLimit of 5000');
+  }
+  expect(upstream).not.toHaveBeenCalled();
+});
+
+it.each([
+  [undefined, 'missing'],
+  [[{ url: 'invalid' }], 'unreadable'],
+] as const)(
+  'distinguishes unavailable list %j from zero links',
+  async (associatedDocuments, reason) => {
+    detail = {
+      results: [{ investigations: [{ nhtsaActionNumber: nhtsaId, associatedDocuments }] }],
+    };
+    const r = await runToolContract(searchInvestigations, lookup);
+    expect(r.structuredContent).toMatchObject({
+      totalCount: 1,
+      notice: expect.stringContaining(reason),
+    });
+    expect(r.structuredContent).not.toHaveProperty('investigations.0.documents');
+    expect(readerText(r.content)).toContain(reason);
+  },
+);
+
+it('keeps the other campaign available when one list is incomplete before filtering', async () => {
+  detail = {
+    results: [
+      {
+        recalls: [
+          {
+            nhtsaCampaignNumber: '00V419001',
+            associatedDocuments: docs,
+            associatedDocumentsCount: 4,
+          },
+          {
+            nhtsaCampaignNumber: '00V419002',
+            associatedDocuments: docs,
+            associatedDocumentsCount: 3,
+          },
+        ],
+      },
+    ],
+  };
+  const r = await runToolContract(searchRecalls, {
+    campaignNumber: '00V419',
+    includeDocuments: true,
+    documentQuery: 'other',
+    documentLimit: 5000,
+  });
+  expect(r.structuredContent).toMatchObject({
+    recalls: [
+      { campaignNumber: '00V419001' },
+      { documentCount: 1, documentTotal: 3, documents: [{ title: 'other' }] },
+    ],
+    notice: expect.stringMatching(/00V419001.*incomplete/),
+  });
+  expect(r.structuredContent).not.toHaveProperty('recalls.0.documentCount');
+  expect(readerText(r.content)).toContain('incomplete');
+  expect(readerText(r.content)).toContain('1 matched of 3 listed');
+  expect(readerText(r.content)).not.toContain('lowered');
+});
+
+it('discloses inactive inputs and never requests documents for them', async () => {
+  const args = { documentQuery: 'resume', documentOffset: 0, documentLimit: 7000 };
+  for (const r of [
+    await runToolContract(searchInvestigations, { nhtsaId, ...args }),
+    await runToolContract(searchRecalls, {
+      campaignNumber: '00V419',
+      includeDocuments: false,
+      ...args,
+    }),
+  ]) {
+    expect(r.structuredContent).toMatchObject({ notice: expect.stringContaining('no effect') });
+    expect(readerText(r.content)).toContain('includeDocuments');
+  }
+  expect(upstream.mock.calls.some(([u]) => u.includes('safetyIssues'))).toBe(false);
+});
+
+it.each([
+  { documentLimit: 0 },
+  { documentLimit: 1.2 },
+  { documentOffset: -1 },
+  { documentOffset: 0.5 },
+])('rejects invalid document paging %j', (args) => {
+  expect(searchInvestigations.input.safeParse(args).success).toBe(false);
+});
+
+it('keeps free text literal, separator-only IDs scoped, and same-day documents in source order', async () => {
+  for (const filter of [
+    { query: 'PE22-011' },
+    { nhtsaId: ' – - ' },
+    { nhtsaId: 'PE22011,EA23003' },
+  ]) {
+    const result = await runToolContract(searchInvestigations, filter);
+    expect(result.structuredContent).toMatchObject({ totalCount: 0 });
+  }
+  detail = {
+    results: [
+      {
+        investigations: [
+          {
+            nhtsaActionNumber: nhtsaId,
+            associatedDocuments: [
+              { summary: 'B', url, loadDate: '2025-10-01' },
+              { summary: 'A', url, loadDate: '2025-10-01' },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+  const result = await runToolContract(searchInvestigations, { nhtsaId, includeDocuments: true });
+  expect(result.structuredContent).toMatchObject({
+    investigations: [{ documents: [{ title: 'B' }, { title: 'A' }] }],
+  });
+});
 
 it('returns the investigation summary by default without requesting documents', async () => {
   const result = await runToolContract(searchInvestigations, { nhtsaId });
@@ -55,7 +314,8 @@ it('returns the investigation summary by default without requesting documents', 
     investigations: [{ nhtsaId, summary: 'Summary' }],
   });
   expect(readerText(result.content)).toContain('Summary');
-  expect(upstream).toHaveBeenCalledTimes(1);
+  expect(upstream).toHaveBeenCalledTimes(2);
+  expect(upstream.mock.calls.some(([u]) => u.includes('safetyIssues'))).toBe(false);
 });
 
 it('orders dated links first and retains repeated, multiline titles', async () => {
@@ -101,6 +361,8 @@ it.each([
     limit: 51,
   });
   expect(r.structuredContent).not.toHaveProperty('investigations.0.documents');
+  expect(r.structuredContent).not.toHaveProperty('investigations.0.documentTotal');
+  expect(r.structuredContent).not.toHaveProperty('investigations.0.documentCount');
   expect(r.structuredContent).toMatchObject({
     totalCount: 1,
     notice: expect.stringContaining('could not be loaded'),

@@ -53,7 +53,7 @@ it('filters by terms, component and inclusive dates before counting and paging',
   });
   expect(fetch).toHaveBeenCalledWith(
     expect.stringContaining(
-      'model=CR-V&modelYear=2019&data=manufacturercommunications&productDetail=all&max=1',
+      'model=CR-V&modelYear=2019&data=manufacturercommunications&productDetail=all&max=50&offset=0',
     ),
     expect.anything(),
   );
@@ -74,6 +74,119 @@ it('filters by terms, component and inclusive dates before counting and paging',
     '1 of 2',
   ])
     expect(text).toContain(s);
+});
+
+it('unions equal-sized variant lists in first-seen order before filtering and paging', async () => {
+  const variants = [[row], [row], [{ ...row, nhtsaIdNumber: 2 }], [{ ...row, nhtsaIdNumber: 3 }]];
+  reply({
+    results: variants.map((items, vehicleId) => ({
+      vehicleId,
+      manufacturerCommunicationsCount: items.length,
+      safetyIssues: { manufacturerCommunications: items },
+    })),
+  });
+  const result = await runToolContract(searchBulletins, {
+    ...vehicle,
+    query: '"head gasket"',
+    offset: 1,
+    limit: 1,
+  });
+  expect(result.structuredContent).toMatchObject({ totalCount: 3, bulletins: [{ nhtsaId: 2 }] });
+  expect(readerText(result.content)).toContain('1 of 3');
+});
+
+it.each([false, true])(
+  'reads beyond full pages despite misleading totals, stalled=%s',
+  async (stalled) => {
+    const page = (start: number, count: number) => ({
+      meta: { pagination: { total: count, nextUrl: null } },
+      results: Array.from({ length: count }, (_, i) => ({
+        vehicleId: start + i,
+        safetyIssues: { manufacturerCommunications: [{ nhtsaIdNumber: start + i }] },
+      })),
+    });
+    reply(page(1, 50));
+    reply(page(stalled ? 1 : 51, 50));
+    if (!stalled) reply(page(101, 1));
+    const result = await runToolContract(searchBulletins, { ...vehicle, offset: 100 });
+    if (stalled) {
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).not.toHaveProperty('totalCount');
+    } else {
+      expect(result.structuredContent).toMatchObject({
+        totalCount: 101,
+        bulletins: [{ nhtsaId: 101 }],
+      });
+      expect(readerText(result.content)).toContain('NHTSA 101');
+      expect(fetch).toHaveBeenLastCalledWith(
+        expect.stringContaining('offset=100'),
+        expect.anything(),
+      );
+    }
+  },
+);
+
+it('preserves comma-bearing component names in both modes', async () => {
+  const components = ['ENGINE AND ENGINE COOLING', 'FUEL SYSTEM, GASOLINE'];
+  const record = { ...row, components: components.map((name) => ({ name })) };
+  list([record]);
+  single([record]);
+  list([record]);
+  for (const args of [vehicle, { nhtsaId }]) {
+    const result = await runToolContract(searchBulletins, args);
+    expect(result.structuredContent).toMatchObject({ bulletins: [{ components }] });
+    expect(readerText(result.content)).toContain(
+      'ENGINE AND ENGINE COOLING; FUEL SYSTEM, GASOLINE',
+    );
+  }
+  const miss = await runToolContract(searchBulletins, {
+    ...vehicle,
+    component: 'COOLING, FUEL SYSTEM',
+  });
+  expect(miss.structuredContent).toMatchObject({ totalCount: 0 });
+});
+
+it('separates product types and manufacturers and keeps yearless products', async () => {
+  const base = {
+    productMake: 'Honda',
+    productModel: 'Civic',
+    type: 'Vehicle',
+    manufacturer: 'Honda',
+  };
+  const products = [
+    { ...base, productYear: '2023' },
+    { ...base, productYear: '2022' },
+    { ...base, productYear: '2022' },
+    { ...base, manufacturer: 'Other', productYear: '9999' },
+    { ...base, type: 'Part', productYear: 'ALL' },
+    { productMake: 'Acura', productModel: 'Integra', productYear: '2024' },
+  ];
+  single([{ ...row, associatedProducts: products, associatedProductsCount: 6 }]);
+  const result = await runToolContract(searchBulletins, { nhtsaId });
+  expect(result.structuredContent).toMatchObject({
+    bulletins: [
+      {
+        vehicles: [
+          { make: 'Acura', model: 'Integra', years: ['2024'] },
+          {
+            make: 'Honda',
+            model: 'Civic',
+            manufacturer: 'Honda',
+            type: 'Vehicle',
+            years: ['2022', '2023'],
+          },
+          { manufacturer: 'Other', years: [] },
+          { type: 'Part', years: ['ALL'] },
+        ],
+      },
+    ],
+  });
+  expect(readerText(result.content)).toContain('2022, 2023');
+  expect(readerText(result.content)).not.toContain('9999');
+  single([{ ...row, associatedProducts: products, associatedProductsCount: 7 }]);
+  const incomplete = await runToolContract(searchBulletins, { nhtsaId });
+  expect(incomplete.structuredContent).not.toHaveProperty('bulletins.0.vehicles');
+  expect(readerText(incomplete.content)).toContain('covered products is unavailable');
 });
 
 it('keeps coverage and clamp guidance and distinguishes an overshoot', async () => {
@@ -152,7 +265,9 @@ it('returns every product and the linked document, preserving different posting 
       { date: '2026-09-25', documents: [{ title: 'Bulletin', url, postedDate: '2026-10-02' }] },
     ],
   });
-  expect(result.structuredContent).toHaveProperty('bulletins.0.vehicles.length', 246);
+  expect(result.structuredContent).toHaveProperty('bulletins.0.vehicles', [
+    { model: 'CR-V', years: products.map((product) => product.productYear) },
+  ]);
   expect(firstText(result.content)).toContain(url);
   expect(readerText(result.content)).toContain('2145 · CR-V');
 });

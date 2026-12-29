@@ -23,6 +23,7 @@ import {
   outOfBoundsMessage,
   renderNotice,
 } from '@/services/nhtsa/format.js';
+import { lookupMake, makeQuery, uncheckedMakeNotice } from '@/services/nhtsa/make-lookup.js';
 import { formatDocuments } from '@/services/nhtsa/safety-documents.js';
 import {
   componentMatcher,
@@ -46,7 +47,9 @@ export const searchBulletins = tool(TOOL_NAME, {
     make: z
       .string()
       .optional()
-      .describe('Vehicle make, e.g. Honda. Required with model and modelYear.'),
+      .describe(
+        'Required with model and modelYear. An empty bulletin list tries one space/hyphen alternate for the make.',
+      ),
     model: z.string().optional().describe('Vehicle model as listed by NHTSA, e.g. CR-V.'),
     modelYear: z.number().int().optional().describe('Vehicle model year.'),
     nhtsaId: z
@@ -81,14 +84,22 @@ export const searchBulletins = tool(TOOL_NAME, {
       .describe('Number of matching bulletins to skip. Defaults to zero.'),
   }),
   output: z.object({
-    bulletins: z.array(bulletinSchema).describe('Matching communications in NHTSA order.'),
+    bulletins: z
+      .array(bulletinSchema)
+      .describe(
+        'Matching communications in first-seen NHTSA order across all vehicle variants, once per ID.',
+      ),
     totalCount: z.number().describe('Matches before pagination.'),
     returned: z.number().describe('Bulletins returned.'),
     offset: z.number().describe('Starting offset.'),
     limit: z.number().describe('Applied page size, one for ID lookup.'),
   }),
   enrichment: {
-    effectiveQuery: z.string().describe('Vehicle and active filters or NHTSA bulletin ID.'),
+    effectiveQuery: z
+      .string()
+      .describe(
+        'Vehicle, active filters and any alternate make that matched, or NHTSA bulletin ID.',
+      ),
     notice: z.string().describe('Coverage limitations, incomplete data and paging guidance.'),
   },
   enrichmentTrailer: { notice: { render: renderNotice } },
@@ -180,7 +191,12 @@ export const searchBulletins = tool(TOOL_NAME, {
     const offset = input.offset ?? 0;
     const terms = query ? queryTerms(query) : undefined;
     const matchesComponent = component && componentMatcher(component);
-    const rows = await getBulletins({ make, model, modelYear }, ctx.signal);
+    const deadline = AbortSignal.timeout(45_000);
+    const { rows, alternate, unchecked } = await lookupMake(make, ctx.signal, (name, signal) =>
+      getBulletins({ make: name, model, modelYear }, signal, deadline),
+    );
+    const uncheckedMake = uncheckedMakeNotice({ bulletins: unchecked });
+    if (uncheckedMake) notices.push(uncheckedMake);
     let unknownDates = 0;
     const matches = rows.filter((row) => {
       if (matchesComponent && !row.components?.some(matchesComponent)) return false;
@@ -220,7 +236,10 @@ export const searchBulletins = tool(TOOL_NAME, {
     ]
       .filter((value) => value !== undefined && value !== '')
       .join(' ');
-    ctx.enrich({ effectiveQuery, notice: notices.join(' ') });
+    ctx.enrich({
+      effectiveQuery: makeQuery(effectiveQuery, { bulletins: alternate }),
+      notice: notices.join(' '),
+    });
     return { ...page, bulletins };
   },
   format(result) {
@@ -232,7 +251,7 @@ export const searchBulletins = tool(TOOL_NAME, {
         `### NHTSA ${row.nhtsaId}`,
         `**Bulletin:** ${formatText(row.bulletinNumber)}`,
         `**Date:** ${formatText(row.date)}`,
-        `**Components:** ${formatText(row.components?.join(', '))}`,
+        `**Components:** ${formatText(row.components?.join('; '))}`,
         `**Summary:** ${formatText(row.summary)}`,
       );
       if (row.documents) lines.push(...formatDocuments(row.documents));
@@ -243,7 +262,7 @@ export const searchBulletins = tool(TOOL_NAME, {
         for (const vehicle of row.vehicles) {
           const label = [
             vehicle.type,
-            vehicle.modelYear,
+            vehicle.years.join(', '),
             vehicle.make,
             vehicle.model,
             vehicle.manufacturer,

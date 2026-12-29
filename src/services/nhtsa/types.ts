@@ -92,7 +92,7 @@ export interface RawProductModel {
 }
 
 /** /SafetyRatings/VehicleId/... — full detail. */
-export interface RawSafetyRating {
+export interface RawSafetyRating extends RawSafetyRatingModel {
   ComplaintsCount?: number;
   'combinedSideBarrierAndPoleRating-Front'?: string;
   'combinedSideBarrierAndPoleRating-Rear'?: string;
@@ -108,7 +108,9 @@ export interface RawSafetyRating {
   OverallSideCrashRating?: string;
   RecallsCount?: number;
   RolloverPossibility?: number;
+  RolloverPossibility2?: number;
   RolloverRating?: string;
+  RolloverRating2?: string;
   SideCrashDriversideRating?: string;
   SideCrashPassengersideRating?: string;
   SidePoleCrashRating?: string;
@@ -143,15 +145,11 @@ export interface Recall {
   summary?: string;
 }
 
-/**
- * One make/model entry covered by a recall campaign. Equipment and tire campaigns name the
- * part here — make is the brand, model is the part — and carry no model year. Upstream may
- * omit any of the three.
- */
+/** One make and model per campaign. Parts without a reported year have an empty year list. */
 export interface AffectedVehicle {
   make?: string;
   model?: string;
-  modelYear?: number;
+  modelYears: number[];
 }
 
 /**
@@ -189,6 +187,7 @@ export interface IndexedRecall {
   component?: string;
   consequence?: string;
   manufacturer: string;
+  manufacturerCampaignNumber?: string;
   /** NHTSA's notes on the campaign; older campaigns carry their defect text here. */
   notes?: string;
   parkIt?: boolean;
@@ -287,6 +286,13 @@ export interface SafetyRatingVariant {
   vehicleId: number;
 }
 
+/** A vehicle identity for the supplemental NCAP query. */
+export interface RatingLookup {
+  make: string;
+  model: string;
+  modelYear: number;
+}
+
 export interface SafetyRating {
   adasFeatures: {
     electronicStabilityControl?: string;
@@ -300,11 +306,14 @@ export interface SafetyRating {
     passengerSide?: string;
   };
   investigationCount?: number;
+  /** Internal only, read from NCAP detail even for a vehicleId-only query. */
+  lookup?: RatingLookup;
   overallRating?: string;
   recallsCount?: number;
   rollover: {
     rating?: string;
     probability?: number;
+    twoWheelDrive?: { rating: string; probability?: number; dynamicTipResult?: string };
     dynamicTipResult?: string;
   };
   sideCrash: {
@@ -387,13 +396,15 @@ export interface Investigation {
   closeDate?: string;
   components?: string[]; // distinct components from flat-file association rows
   investigationType?: string;
+  /** Only a complete open list can establish that an undated O means open. */
+  listedOpen?: true;
   makes?: string[]; // distinct makes from flat-file association rows
   manufacturers?: string[]; // distinct MFR_NAME values, first-seen row order; absent when no row names one
   models?: string[]; // distinct models from flat-file association rows
   nhtsaId?: string;
   openDate?: string;
   recallCampaigns?: string[]; // distinct CAMPNO values, unpadded as NHTSA lists them — nhtsa_search_recalls campaignNumber
-  status?: string; // 'O' = no close date reported, 'C' = closed
+  status?: string; // O listed open or unchecked, C dated closure, U undated and unlisted
   subject?: string;
   summary?: string;
   /**

@@ -17,7 +17,7 @@ const ServerConfigSchema = z.object({
     .stringbool()
     .default(true)
     .describe(
-      'Clamp an over-cap page size or VIN batch to its cap with a notice; false rejects it instead',
+      'Clamp limit, documentLimit and VIN batches with a notice. Set false to reject oversized requests instead.',
     ),
 });
 

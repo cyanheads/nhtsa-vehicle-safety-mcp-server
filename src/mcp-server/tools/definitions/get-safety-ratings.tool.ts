@@ -7,14 +7,18 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import {
-  formatRolloverProbability,
+  formatRatingDetails,
+  formatRollover,
   formatStars,
   formatText,
   renderNotice,
 } from '@/services/nhtsa/format.js';
+import { lookupMake, makeQuery, uncheckedMakeNotice } from '@/services/nhtsa/make-lookup.js';
 import { getNhtsaService } from '@/services/nhtsa/nhtsa-service.js';
+import { supplementRatings } from '@/services/nhtsa/rating-details.js';
+import { safetyRatingSchema } from '@/services/nhtsa/safety-rating-schema.js';
 import { requestText } from '@/services/nhtsa/search-text.js';
-import type { SafetyRating } from '@/services/nhtsa/types.js';
+import type { RatingLookup, SafetyRating } from '@/services/nhtsa/types.js';
 
 function formatCount(count: number | undefined): string {
   return count == null ? 'N/A' : String(count);
@@ -22,7 +26,7 @@ function formatCount(count: number | undefined): string {
 
 export const getSafetyRatings = tool('nhtsa_get_safety_ratings', {
   description:
-    'Get NCAP crash test ratings and ADAS feature availability for a vehicle. Use when the user specifically wants crash test stars, rollover risk, or wants to compare safety features across vehicles. NCAP data available from 1990+, best coverage for 2011+.',
+    'Get NCAP crash test ratings, safety concerns, test notes, ADAS availability and recommended feature evaluations. Use for crash test stars, rollover risk or comparing safety features across vehicles. NCAP data available from 1990+, best coverage for 2011+.',
   annotations: { readOnlyHint: true },
   inputAliases: { year: 'modelYear' },
   input: z.object({
@@ -30,7 +34,7 @@ export const getSafetyRatings = tool('nhtsa_get_safety_ratings', {
       .string()
       .optional()
       .describe(
-        'Vehicle manufacturer. Required with model and modelYear when vehicleId is omitted.',
+        'Required with model and modelYear when vehicleId is omitted. An empty variant list tries one space/hyphen alternate for the make.',
       ),
     model: z
       .string()
@@ -55,61 +59,8 @@ export const getSafetyRatings = tool('nhtsa_get_safety_ratings', {
   output: z.object({
     ratings: z
       .array(
-        z
-          .object({
-            vehicleId: z.number().describe('NCAP vehicle ID'),
-            vehicleDescription: z.string().optional().describe('Vehicle variant description'),
-            overallRating: z
-              .string()
-              .optional()
-              .describe('Overall safety rating (1-5 stars or "Not Rated")'),
-            frontalCrash: z
-              .object({
-                overall: z.string().optional().describe('Overall frontal crash rating'),
-                driverSide: z.string().optional().describe('Driver-side rating'),
-                passengerSide: z.string().optional().describe('Passenger-side rating'),
-              })
-              .describe('Frontal crash test results'),
-            sideCrash: z
-              .object({
-                overall: z.string().optional().describe('Overall side crash rating'),
-                driverSide: z.string().optional().describe('Driver-side rating'),
-                passengerSide: z.string().optional().describe('Passenger-side rating'),
-                combinedBarrierPoleFront: z
-                  .string()
-                  .optional()
-                  .describe('Combined barrier/pole front rating'),
-                combinedBarrierPoleRear: z
-                  .string()
-                  .optional()
-                  .describe('Combined barrier/pole rear rating'),
-                barrierOverall: z.string().optional().describe('Side barrier overall rating'),
-                pole: z.string().optional().describe('Side pole crash rating'),
-              })
-              .describe('Side crash test results'),
-            rollover: z
-              .object({
-                rating: z.string().optional().describe('Rollover resistance rating'),
-                probability: z.number().optional().describe('Rollover probability (0-1 scale)'),
-                dynamicTipResult: z.string().optional().describe('Dynamic tip test result'),
-              })
-              .describe('Rollover risk assessment'),
-            adasFeatures: z
-              .object({
-                electronicStabilityControl: z
-                  .string()
-                  .optional()
-                  .describe('Electronic stability control: "Standard", "Optional", or "No"'),
-                forwardCollisionWarning: z
-                  .string()
-                  .optional()
-                  .describe('Forward collision warning: "Standard", "Optional", or "No"'),
-                laneDepartureWarning: z
-                  .string()
-                  .optional()
-                  .describe('Lane departure warning: "Standard", "Optional", or "No"'),
-              })
-              .describe('Advanced driver assistance features'),
+        safetyRatingSchema
+          .extend({
             complaintsCount: z
               .number()
               .optional()
@@ -134,11 +85,16 @@ export const getSafetyRatings = tool('nhtsa_get_safety_ratings', {
       .describe('Safety ratings per vehicle variant'),
   }),
   enrichment: {
+    effectiveQuery: z
+      .string()
+      .describe(
+        'Vehicle ID or requested vehicle, including the alternate make if NCAP matched it.',
+      ),
     notice: z
       .string()
       .optional()
       .describe(
-        'Guidance when no NCAP ratings are found — coverage notes, adjacent years, and the lookup listing the model names NCAP files the vehicle under.',
+        'Unchecked supplemental sections by vehicleId, or coverage and model-name guidance when no ratings are found, naming an alternate make spelling that could not be read.',
       ),
   },
   enrichmentTrailer: { notice: { render: renderNotice } },
@@ -168,9 +124,13 @@ export const getSafetyRatings = tool('nhtsa_get_safety_ratings', {
       throw ctx.fail('mode_conflict', 'Use vehicleId alone, or make + model + modelYear.');
     }
     let ratings: SafetyRating[] = [];
+    let lookup: RatingLookup | undefined;
+    const deadline = AbortSignal.timeout(45_000);
+    const signal = AbortSignal.any([ctx.signal, deadline]);
 
     if (input.vehicleId != null) {
-      const rating = await svc.getSafetyRating(input.vehicleId, ctx.signal);
+      ctx.enrich({ effectiveQuery: `vehicleId=${input.vehicleId}` });
+      const rating = await svc.getSafetyRating(input.vehicleId, signal);
       if (rating) {
         ratings = [rating];
       } else {
@@ -185,19 +145,26 @@ export const getSafetyRatings = tool('nhtsa_get_safety_ratings', {
           'Provide either vehicleId, or make + model + modelYear to look up NCAP safety ratings.',
         );
       }
-      const variants = await svc.getSafetyRatingVariants(
-        input.modelYear,
-        input.make,
-        input.model,
-        ctx.signal,
+      const { make, model, modelYear } = input;
+      const {
+        rows: variants,
+        alternate,
+        unchecked,
+      } = await lookupMake(make, signal, (name, bound) =>
+        svc.getSafetyRatingVariants(modelYear, name, model, bound),
       );
+      lookup = { make: alternate ?? make, model, modelYear };
+      ctx.enrich({
+        effectiveQuery: makeQuery(`${make} ${model} ${modelYear}`, { ncap: alternate }),
+      });
       if (variants.length === 0) {
+        const uncheckedMake = uncheckedMakeNotice({ ncap: unchecked });
         ctx.enrich.notice(
-          `No NCAP crash test data for ${input.make} ${input.model} ${input.modelYear}. NCAP coverage starts from 1990, with best coverage for 2011+. Adjacent model years or a different trim or drivetrain may have ratings, or NHTSA may list them under another model name. List the names with nhtsa_lookup_vehicles operation="dataset_models" for this make and model year, then search ratings under each.`,
+          `${uncheckedMake ? `${uncheckedMake} ` : ''}No NCAP crash test data for ${input.make} ${input.model} ${input.modelYear}. NCAP coverage starts from 1990, with best coverage for 2011+. Adjacent model years or a different trim or drivetrain may have ratings, or NHTSA may list them under another model name. List the names with nhtsa_lookup_vehicles operation="dataset_models" for this make and model year, then search ratings under each.`,
         );
       } else {
         ratings = (
-          await Promise.all(variants.map((v) => svc.getSafetyRating(v.vehicleId, ctx.signal)))
+          await Promise.all(variants.map((v) => svc.getSafetyRating(v.vehicleId, signal)))
         ).filter((r): r is NonNullable<typeof r> => r !== null);
       }
     }
@@ -209,7 +176,9 @@ export const getSafetyRatings = tool('nhtsa_get_safety_ratings', {
       variants: ratings.length,
     });
 
-    return { ratings };
+    const details = await supplementRatings(ratings, lookup, ctx.signal, deadline);
+    if (details.notice) ctx.enrich.notice(details.notice);
+    return { ratings: details.ratings };
   },
 
   format: (result) => {
@@ -247,11 +216,7 @@ export const getSafetyRatings = tool('nhtsa_get_safety_ratings', {
         `Combined Barrier/Pole — Front: ${formatStars(r.sideCrash.combinedBarrierPoleFront)} | Rear: ${formatStars(r.sideCrash.combinedBarrierPoleRear)}\n`,
       );
 
-      lines.push('### Rollover');
-      lines.push(`Rating: ${formatStars(r.rollover.rating)}`);
-      lines.push(
-        `Probability: ${formatRolloverProbability(r.rollover.probability)} | Tip test: ${formatText(r.rollover.dynamicTipResult)}\n`,
-      );
+      lines.push(...formatRollover(r.rollover, 'standalone'), '');
 
       lines.push('### ADAS Features');
       lines.push(`ESC: ${formatText(r.adasFeatures.electronicStabilityControl)}`);
@@ -259,6 +224,7 @@ export const getSafetyRatings = tool('nhtsa_get_safety_ratings', {
         `Forward Collision Warning: ${formatText(r.adasFeatures.forwardCollisionWarning)}`,
       );
       lines.push(`Lane Departure Warning: ${formatText(r.adasFeatures.laneDepartureWarning)}\n`);
+      lines.push(...formatRatingDetails(r));
 
       lines.push(
         `*Linked to this NCAP record only — Complaints: ${formatCount(r.complaintsCount)} | Recalls: ${formatCount(r.recallsCount)} | Investigations: ${formatCount(r.investigationCount)}. Use nhtsa_search_complaints / nhtsa_search_recalls / nhtsa_search_investigations for vehicle-level totals.*\n`,

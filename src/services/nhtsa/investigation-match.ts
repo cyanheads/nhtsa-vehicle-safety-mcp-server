@@ -23,6 +23,7 @@ export const INVESTIGATION_TYPE_MAP: ReadonlyMap<string, string> = new Map([
 
 const STATUS_MAP: ReadonlyMap<string, string> = new Map([
   ['O', 'No close date reported (status unknown)'],
+  ['U', "No close date reported and not on NHTSA's open list"],
   ['C', 'Closed'],
 ]);
 
@@ -37,7 +38,8 @@ export function investigationTypeName(code: string): string {
 }
 
 /** A missing close date alone cannot establish whether the investigation is still open. */
-export function investigationStatusName(status: string): string {
+export function investigationStatusName(status: string, listedOpen?: true): string {
+  if (status === 'O' && listedOpen) return 'Open';
   return STATUS_MAP.get(status) ?? status;
 }
 

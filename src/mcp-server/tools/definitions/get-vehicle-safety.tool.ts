@@ -12,8 +12,9 @@ import type { BoundedLoad } from '@/services/nhtsa/flat-file.js';
 import {
   formatInvestigationDates,
   formatInvestigationHeading,
+  formatRatingDetails,
   formatRecallAdvisories,
-  formatRolloverProbability,
+  formatRollover,
   formatStars,
   formatText,
   pluralize,
@@ -25,67 +26,12 @@ import {
   investigationTypeName,
   matchedModels,
 } from '@/services/nhtsa/investigation-match.js';
+import { lookupMake, makeQuery, uncheckedMakeNotice } from '@/services/nhtsa/make-lookup.js';
 import { getNhtsaService } from '@/services/nhtsa/nhtsa-service.js';
+import { supplementRatings } from '@/services/nhtsa/rating-details.js';
+import { safetyRatingSchema } from '@/services/nhtsa/safety-rating-schema.js';
 import { requestText } from '@/services/nhtsa/search-text.js';
 import type { Investigation, SafetyRating, SafetyRatingVariant } from '@/services/nhtsa/types.js';
-
-const safetyRatingSchema = z
-  .object({
-    vehicleId: z.number().describe('NCAP vehicle ID for follow-up queries'),
-    vehicleDescription: z.string().optional().describe('Vehicle variant description'),
-    overallRating: z
-      .string()
-      .optional()
-      .describe('Overall safety rating (1-5 stars or "Not Rated")'),
-    frontalCrash: z
-      .object({
-        overall: z.string().optional().describe('Overall frontal crash rating'),
-        driverSide: z.string().optional().describe('Driver-side frontal crash rating'),
-        passengerSide: z.string().optional().describe('Passenger-side frontal crash rating'),
-      })
-      .describe('Frontal crash test ratings'),
-    sideCrash: z
-      .object({
-        overall: z.string().optional().describe('Overall side crash rating'),
-        driverSide: z.string().optional().describe('Driver-side rating'),
-        passengerSide: z.string().optional().describe('Passenger-side rating'),
-        combinedBarrierPoleFront: z
-          .string()
-          .optional()
-          .describe('Combined barrier/pole front rating'),
-        combinedBarrierPoleRear: z
-          .string()
-          .optional()
-          .describe('Combined barrier/pole rear rating'),
-        barrierOverall: z.string().optional().describe('Side barrier overall rating'),
-        pole: z.string().optional().describe('Side pole crash rating'),
-      })
-      .describe('Side crash test ratings'),
-    rollover: z
-      .object({
-        rating: z.string().optional().describe('Rollover resistance rating'),
-        probability: z.number().optional().describe('Rollover probability (0-1 scale)'),
-        dynamicTipResult: z.string().optional().describe('Dynamic tip test result'),
-      })
-      .describe('Rollover risk assessment'),
-    adasFeatures: z
-      .object({
-        electronicStabilityControl: z
-          .string()
-          .optional()
-          .describe('Electronic stability control: "Standard", "Optional", or "No"'),
-        forwardCollisionWarning: z
-          .string()
-          .optional()
-          .describe('Forward collision warning: "Standard", "Optional", or "No"'),
-        laneDepartureWarning: z
-          .string()
-          .optional()
-          .describe('Lane departure warning: "Standard", "Optional", or "No"'),
-      })
-      .describe('Advanced driver assistance features'),
-  })
-  .describe('Safety ratings for a single vehicle variant');
 
 const recallTextField = z.enum(['summary', 'remedy', 'notes']);
 const recallSchema = z
@@ -147,12 +93,12 @@ const investigationSchema = z
       .string()
       .optional()
       .describe(
-        'Derived from the first row for this ID. "O" means no close date was reported and the current status is unknown. "C" means closed.',
+        'C means closed. O means listed open, or status unknown when the open list is unavailable. U means no bulk close date and absent from the open list. Use nhtsa_search_investigations with nhtsaId to check U for a close date.',
       ),
     statusName: z
       .string()
       .optional()
-      .describe('“Closed” or “No close date reported (status unknown)”'),
+      .describe('Open, Closed, or the reason the current status is unknown.'),
     subject: z.string().optional().describe('Investigation subject'),
     openDate: z.string().optional().describe('Date the investigation opened (YYYY-MM-DD)'),
     closeDate: z
@@ -211,7 +157,6 @@ const vehicleSafetyOutputSchema = z.object({
 
 type VehicleSafetyOutput = z.infer<typeof vehicleSafetyOutputSchema>;
 type SectionStatus = VehicleSafetyOutput['sectionStatus'];
-type SafetyRatingsResult = NonNullable<VehicleSafetyOutput['safetyRatings']>;
 type ComplaintSummary = NonNullable<VehicleSafetyOutput['complaintSummary']>;
 type InvestigationRow = NonNullable<VehicleSafetyOutput['investigations']>[number];
 
@@ -238,20 +183,6 @@ function omitUndefined<T extends Record<string, unknown>>(value: T): DefinedOpti
   ) as DefinedOptionalFields<T>;
 }
 
-function mapSafetyRatings(ratings: SafetyRating[]): SafetyRatingsResult {
-  return ratings.map((rating) => ({
-    vehicleId: rating.vehicleId,
-    ...omitUndefined({
-      vehicleDescription: rating.vehicleDescription,
-      overallRating: rating.overallRating,
-    }),
-    frontalCrash: rating.frontalCrash,
-    sideCrash: rating.sideCrash,
-    rollover: rating.rollover,
-    adasFeatures: rating.adasFeatures,
-  }));
-}
-
 function toInvestigationRow(investigation: Investigation, models: string[]): InvestigationRow {
   const { investigationType, status } = investigation;
   return {
@@ -262,7 +193,7 @@ function toInvestigationRow(investigation: Investigation, models: string[]): Inv
         ? investigationTypeName(investigationType)
         : undefined,
       status,
-      statusName: status ? investigationStatusName(status) : undefined,
+      statusName: status ? investigationStatusName(status, investigation.listedOpen) : undefined,
       subject: investigation.subject,
       openDate: investigation.openDate,
       closeDate: investigation.closeDate,
@@ -322,12 +253,11 @@ function formatSafetyRatingsSection(result: VehicleSafetyOutput): string[] {
     lines.push(
       `**Side Crash:** ${formatStars(rating.sideCrash.overall)} | Driver: ${formatStars(rating.sideCrash.driverSide)} | Passenger: ${formatStars(rating.sideCrash.passengerSide)} | Barrier: ${formatStars(rating.sideCrash.barrierOverall)} | Pole: ${formatStars(rating.sideCrash.pole)} | Combined Front: ${formatStars(rating.sideCrash.combinedBarrierPoleFront)} | Combined Rear: ${formatStars(rating.sideCrash.combinedBarrierPoleRear)}`,
     );
-    lines.push(
-      `**Rollover:** ${formatStars(rating.rollover.rating)} | Probability: ${formatRolloverProbability(rating.rollover.probability)} | Tip test: ${formatText(rating.rollover.dynamicTipResult)}`,
-    );
+    lines.push(...formatRollover(rating.rollover, 'profile'));
     lines.push(
       `**ADAS:** ESC: ${formatText(rating.adasFeatures.electronicStabilityControl)} | Forward Collision Warning: ${formatText(rating.adasFeatures.forwardCollisionWarning)} | Lane Departure Warning: ${formatText(rating.adasFeatures.laneDepartureWarning)}`,
     );
+    lines.push(...formatRatingDetails(rating));
     lines.push('');
   }
 
@@ -519,7 +449,7 @@ function modelNameNotice(counts: Record<VehicleSafetySection, number | undefined
 
 export const getVehicleSafety = tool('nhtsa_get_vehicle_safety', {
   description:
-    'Get a comprehensive safety profile for a vehicle. Combines NCAP crash test ratings, recalls, a complaint summary, and the defect investigations covering the vehicle into a single response. Use as the default when asked about vehicle safety, reliability, or purchase decisions. Set includeSummary to false for compact recalls with consequences and advisories. Complaint data may be cached for up to ten minutes. Investigation rows omit summaries. Read available summaries with nhtsa_search_investigations by nhtsaId.',
+    'Get a vehicle safety profile with NCAP ratings, safety concerns, test notes, recommended features, recalls, a complaint summary, and defect investigations. Use as the default when asked about vehicle safety, reliability, or purchase decisions. Set includeSummary to false for compact recalls with consequences and advisories. Complaint data may be cached for up to ten minutes. Investigation rows omit summaries. Read available summaries with nhtsa_search_investigations by nhtsaId.',
   annotations: { readOnlyHint: true },
   inputAliases: { year: 'modelYear' },
   input: z.object({
@@ -527,7 +457,9 @@ export const getVehicleSafety = tool('nhtsa_get_vehicle_safety', {
       .string()
       .trim()
       .min(1)
-      .describe('Nonblank vehicle manufacturer (e.g., "Toyota", "Ford"). Case-insensitive.'),
+      .describe(
+        'Nonblank vehicle manufacturer, case-insensitive. Empty live lists each try one space/hyphen alternate.',
+      ),
     model: z
       .string()
       .trim()
@@ -544,12 +476,14 @@ export const getVehicleSafety = tool('nhtsa_get_vehicle_safety', {
   output: vehicleSafetyOutputSchema,
   enrichment: {
     investigationsFileModifiedAt,
-    effectiveQuery: z.string().describe('The vehicle queried, as "make model modelYear".'),
+    effectiveQuery: z
+      .string()
+      .describe('Requested vehicle and any alternate make that matched by source.'),
     notice: z
       .string()
       .optional()
       .describe(
-        'Includes the last successful load time when investigation data is stale and retrieval guidance for omitted recall text. Also gives guidance when no section matched the vehicle, or when recalls or complaints matched nothing while another section had records. NHTSA can file one vehicle under different model names in each dataset, so the notice names the lookup that lists them and the tag marking the names each dataset uses. Empty NCAP ratings or investigations alone never trigger model-name guidance.',
+        'Names unchecked NCAP details by vehicleId, alternate make spellings that could not be read, unavailable investigation status data, the last successful load time for stale investigation data, and retrieval guidance for omitted recall text. Also gives guidance when no section matched the vehicle, or when recalls or complaints matched nothing while another section had records. NHTSA can file one vehicle under different model names in each dataset, so the notice names the lookup that lists them and the tag marking the names each dataset uses. Empty NCAP ratings or investigations alone never trigger model-name guidance.',
       ),
   },
   enrichmentTrailer: {
@@ -563,6 +497,8 @@ export const getVehicleSafety = tool('nhtsa_get_vehicle_safety', {
     const model = requestText(input.model);
     const { modelYear } = input;
     const requestContext = { make, model, modelYear };
+    const deadline = AbortSignal.timeout(45_000);
+    const signal = AbortSignal.any([ctx.signal, deadline]);
 
     const warnings: string[] = [];
     const sectionStatus: SectionStatus = {
@@ -572,10 +508,12 @@ export const getVehicleSafety = tool('nhtsa_get_vehicle_safety', {
       investigations: 'available',
     };
 
-    const [variants, recalls, complaints, investigationLoad] = await Promise.all([
+    const [ncap, recallList, complaintList, investigationLoad] = await Promise.all([
       loadVehicleDataSection({
         ctx,
-        request: svc.getSafetyRatingVariants(modelYear, make, model, ctx.signal),
+        request: lookupMake(make, signal, (name, bound) =>
+          svc.getSafetyRatingVariants(modelYear, name, model, bound),
+        ),
         section: 'safetyRatings',
         sectionStatus,
         warnings,
@@ -585,7 +523,9 @@ export const getVehicleSafety = tool('nhtsa_get_vehicle_safety', {
       }),
       loadVehicleDataSection({
         ctx,
-        request: svc.getRecallsByVehicle(make, model, modelYear, ctx.signal),
+        request: lookupMake(make, signal, (name, bound) =>
+          svc.getRecallsByVehicle(name, model, modelYear, bound),
+        ),
         section: 'recalls',
         sectionStatus,
         warnings,
@@ -595,7 +535,9 @@ export const getVehicleSafety = tool('nhtsa_get_vehicle_safety', {
       }),
       loadVehicleDataSection({
         ctx,
-        request: svc.getComplaintsByVehicle(make, model, modelYear, ctx.signal),
+        request: lookupMake(make, signal, (name, bound) =>
+          svc.getComplaintsByVehicle(name, model, modelYear, bound),
+        ),
         section: 'complaints',
         sectionStatus,
         warnings,
@@ -606,13 +548,24 @@ export const getVehicleSafety = tool('nhtsa_get_vehicle_safety', {
       svc.getInvestigationsWithin(ctx.signal),
     ]);
 
-    const safetyRatings = await resolveSafetyRatings(svc, variants, ctx, warnings, sectionStatus);
+    const ratings = await resolveSafetyRatings(
+      svc,
+      ncap?.rows ?? null,
+      ctx,
+      warnings,
+      sectionStatus,
+      signal,
+    );
+    const ratingLookup = { make: ncap?.alternate ?? make, model, modelYear };
+    const details =
+      ratings && (await supplementRatings(ratings, ratingLookup, ctx.signal, deadline));
+    // Record-linked counts belong to the standalone tool. The profile reports vehicle totals.
+    const safetyRatings = details?.ratings.map(
+      ({ complaintsCount, recallsCount, investigationCount, ...rating }) => rating,
+    );
     const recallResults =
-      input.includeSummary === false ? recalls?.map(compactRecall) : (recalls ?? undefined);
-    const complaintSummary =
-      sectionStatus.complaints === 'available' && complaints
-        ? summarizeComplaints(complaints)
-        : undefined;
+      input.includeSummary === false ? recallList?.rows.map(compactRecall) : recallList?.rows;
+    const complaintSummary = complaintList ? summarizeComplaints(complaintList.rows) : undefined;
     const investigations = resolveInvestigations(
       investigationLoad,
       requestContext,
@@ -635,7 +588,13 @@ export const getVehicleSafety = tool('nhtsa_get_vehicle_safety', {
       investigationsStatus: sectionStatus.investigations,
     });
 
-    ctx.enrich({ effectiveQuery: `${make} ${model} ${modelYear}` });
+    ctx.enrich({
+      effectiveQuery: makeQuery(`${make} ${model} ${modelYear}`, {
+        ncap: ncap?.alternate,
+        recalls: recallList?.alternate,
+        complaints: complaintList?.alternate,
+      }),
+    });
     const notice = modelNameNotice({
       safetyRatings: safetyRatings?.length,
       recalls: recallResults?.length,
@@ -649,8 +608,19 @@ export const getVehicleSafety = tool('nhtsa_get_vehicle_safety', {
       input.includeSummary === false && recallResults?.some((row) => 'omittedText' in row)
         ? 'For omitted recall text, call nhtsa_search_recalls with campaignNumber or with the same make, model and modelYear.'
         : undefined;
-    if (notice || stale || omitted)
-      ctx.enrich.notice([stale, notice, omitted].filter(Boolean).join(' '));
+    const statusNotice =
+      investigationLoad.kind === 'ready' &&
+      investigations?.some((row) => row.status === 'O') &&
+      investigationLoad.statusNotice;
+    const uncheckedMake = uncheckedMakeNotice({
+      ncap: ncap?.unchecked,
+      recalls: recallList?.unchecked,
+      complaints: complaintList?.unchecked,
+    });
+    const notices = [stale, uncheckedMake, notice, statusNotice, omitted, details?.notice].filter(
+      Boolean,
+    );
+    if (notices.length) ctx.enrich.notice(notices.join(' '));
 
     return {
       ...(safetyRatings && { safetyRatings }),
@@ -721,7 +691,8 @@ async function resolveSafetyRatings(
   ctx: VehicleSafetyContext,
   warnings: string[],
   sectionStatus: SectionStatus,
-): Promise<SafetyRatingsResult | undefined> {
+  signal: AbortSignal,
+): Promise<SafetyRating[] | undefined> {
   if (!variants || sectionStatus.safetyRatings === 'unavailable') {
     return;
   }
@@ -741,7 +712,7 @@ async function resolveSafetyRatings(
   const ratings = (
     await Promise.all(
       variants.map((variant) =>
-        loadSection(svc.getSafetyRating(variant.vehicleId, ctx.signal), ctx.signal, (error) => {
+        loadSection(svc.getSafetyRating(variant.vehicleId, signal), ctx.signal, (error) => {
           failedVariantCount++;
           ctx.log.warning('Failed to fetch safety rating for variant', {
             vehicleId: variant.vehicleId,
@@ -753,7 +724,7 @@ async function resolveSafetyRatings(
   ).filter((rating): rating is SafetyRating => rating != null);
 
   if (failedVariantCount === 0) {
-    return mapSafetyRatings(ratings);
+    return ratings;
   }
 
   if (ratings.length === 0 && variants.length > 0) {
@@ -767,7 +738,7 @@ async function resolveSafetyRatings(
     `Some NCAP safety ratings could not be retrieved (${failedVariantCount} variant${failedVariantCount === 1 ? '' : 's'}).`,
   );
 
-  return mapSafetyRatings(ratings);
+  return ratings;
 }
 
 /**

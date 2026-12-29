@@ -6,6 +6,7 @@ import { z } from '@cyanheads/mcp-ts-core';
 import { McpError, serviceUnavailable, timeout } from '@cyanheads/mcp-ts-core/errors';
 import { markdownLink } from '@cyanheads/mcp-ts-core/utils';
 import { getNhtsaService } from './nhtsa-service.js';
+import { matchesTerms } from './search-text.js';
 
 /** A document list belongs only to a matched record. Absence means the list is unknown. */
 export const documentsSchema = z
@@ -40,31 +41,80 @@ const rawDocuments = z.array(
   }),
 );
 
-/** Never turn a missing, incomplete or malformed attachment list into a claim of zero links. */
-export function readDocuments(record: {
+interface DocumentRecord {
   associatedDocuments?: unknown;
-  associatedDocumentsCount?: number | null | undefined;
-}): Documents | undefined {
+  associatedDocumentsCount?: unknown;
+}
+
+/** Validate the entire list before filtering, even when only one link was requested. */
+function matchingDocuments(record: DocumentRecord, terms?: readonly string[]) {
   const raw = rawDocuments.safeParse(record.associatedDocuments);
+  if (!raw.success) return record.associatedDocuments == null ? 'missing' : 'unreadable';
   if (
-    !raw.success ||
-    (record.associatedDocumentsCount != null && record.associatedDocumentsCount !== raw.data.length)
+    record.associatedDocumentsCount != null &&
+    record.associatedDocumentsCount !== raw.data.length
   )
-    return;
-  return raw.data
+    return 'incomplete';
+  const matches = terms
+    ? raw.data.filter((doc) =>
+        matchesTerms(terms, doc.summary ?? undefined, doc.fileName ?? undefined),
+      )
+    : raw.data;
+  const documents = matches
     .map((doc) => ({
       title: doc.summary || doc.fileName || doc.url,
       url: doc.url,
       postedDate: reportingDay(doc.loadDate),
     }))
     .sort((a, b) => (b.postedDate ?? '').localeCompare(a.postedDate ?? ''));
+  return { documents, documentTotal: raw.data.length, documentCount: documents.length };
+}
+
+/** Bulletin details return the complete list without paging. */
+export function readDocuments(record: DocumentRecord): Documents | undefined {
+  const matches = matchingDocuments(record);
+  return typeof matches === 'string' ? undefined : matches.documents;
+}
+
+/** Resolve a single full ID after primary record filters and pagination. */
+export function documentPage(
+  record: DocumentRecord | undefined,
+  id: string,
+  page: { terms: readonly string[] | undefined; offset: number; limit: number },
+  notices: string[],
+) {
+  const matches = record && matchingDocuments(record, page.terms);
+  if (typeof matches === 'string' || !matches) {
+    const reason = matches ? ` The document list is ${matches}.` : '';
+    notices.push(`NHTSA documents could not be loaded for ${id}.${reason}`);
+    return;
+  }
+  const { documentCount, documentTotal } = matches;
+  const documents = matches.documents.slice(page.offset, page.offset + page.limit);
+  const next = page.offset + documents.length;
+  if (documentTotal && !documentCount) {
+    notices.push(
+      `No documents matched documentQuery for ${id}. Try fewer terms or omit documentQuery.`,
+    );
+  } else if (documentCount && !documents.length) {
+    notices.push(
+      `documentOffset=${page.offset} is past the end for ${id}. Try a smaller documentOffset.`,
+    );
+  } else if (next < documentCount) {
+    notices.push(`For more documents for ${id}, continue at documentOffset=${next}.`);
+  }
+  return { documents, documentCount, documentTotal };
 }
 
 /** Render a link per document, retaining repeated titles and dates. */
-export function formatDocuments(documents: Documents): string[] {
-  if (!documents.length) return ['**Documents:** None listed.'];
+export function formatDocuments(documents: Documents, count?: number, total?: number): string[] {
+  const heading =
+    count !== undefined && total !== undefined
+      ? `**Documents:** ${count} matched of ${total} listed, showing ${documents.length}.`
+      : '**Documents:**';
+  if (!documents.length) return [total ? heading : `${heading} None listed.`];
   return [
-    '**Documents:**',
+    heading,
     ...documents.map(
       (doc) =>
         `- ${doc.postedDate ? `${doc.postedDate} — ` : ''}${markdownLink(doc.title, doc.url)}`,
@@ -108,8 +158,9 @@ export function safetyResults<T>(raw: unknown, row: z.ZodType<T>): T[] {
 const recordSchema = z.object({
   nhtsaCampaignNumber: z.string().optional(),
   nhtsaActionNumber: z.string().optional(),
-  associatedDocuments: z.unknown(),
-  associatedDocumentsCount: z.number().nullish(),
+  dateClosed: z.unknown().optional(),
+  associatedDocuments: z.unknown().optional(),
+  associatedDocumentsCount: z.unknown().optional(),
 });
 
 /** A prefix resolves in one request. Only exact full IDs can receive a record's links. */
@@ -118,8 +169,8 @@ export async function documentIndex(
   nhtsaId: string,
   signal: AbortSignal,
   deadline: AbortSignal,
-): Promise<Map<string, Documents>> {
-  const index = new Map<string, Documents>();
+) {
+  const index = new Map<string, z.infer<typeof recordSchema>>();
   try {
     const raw = await safetyData(
       'safetyIssues/byNhtsaId',
@@ -137,8 +188,7 @@ export async function documentIndex(
     for (const group of rows) {
       for (const record of group[kind] ?? []) {
         const id = kind === 'recalls' ? record.nhtsaCampaignNumber : record.nhtsaActionNumber;
-        const documents = readDocuments(record);
-        if (id && documents) index.set(id.toUpperCase(), documents);
+        if (id) index.set(id.toUpperCase(), record);
       }
     }
   } catch (error) {

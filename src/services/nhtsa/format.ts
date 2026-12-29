@@ -7,7 +7,9 @@
  * @module services/nhtsa/format
  */
 
+import type { z } from '@cyanheads/mcp-ts-core';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
+import type { safetyRatingSchema } from './safety-rating-schema.js';
 
 /** The optional advisory flags NHTSA attaches to a recall, on every recall shape. */
 export interface RecallAdvisoryFlags {
@@ -73,6 +75,55 @@ export function formatInvestigationDates(i: InvestigationRowText): string {
 
 export function formatRolloverProbability(probability?: number): string {
   return probability == null ? 'Not available' : `${(probability * 100).toFixed(1)}%`;
+}
+
+type Rating = z.infer<typeof safetyRatingSchema>;
+
+/** NCAP only identifies the drivetrains when it reports both scores. */
+export function formatRollover(
+  rollover: Rating['rollover'],
+  layout: 'profile' | 'standalone',
+): string[] {
+  const { twoWheelDrive } = rollover;
+  const stars = formatStars(rollover.rating);
+  const probability = formatRolloverProbability(rollover.probability);
+  const tip = formatText(rollover.dynamicTipResult);
+  const heading = layout === 'profile' ? '**Rollover:**' : '### Rollover';
+  if (!twoWheelDrive) {
+    const measurements = `Probability: ${probability} | Tip test: ${tip}`;
+    return layout === 'profile'
+      ? [`${heading} ${stars} | ${measurements}`]
+      : [heading, `Rating: ${stars}`, measurements];
+  }
+  return [
+    heading,
+    `4x4: ${stars} | Probability: ${probability} | Tip test: ${tip}`,
+    `4x2: ${formatStars(twoWheelDrive.rating)} | Probability: ${formatRolloverProbability(twoWheelDrive.probability)} | Tip test: ${formatText(twoWheelDrive.dynamicTipResult)}`,
+  ];
+}
+
+/** Unknown sections are named in the notice. Only a checked section can say none listed. */
+export function formatRatingDetails(rating: Rating): string[] {
+  const lines: string[] = [];
+  for (const [label, items] of [
+    ['Safety concerns', rating.safetyConcerns],
+    ['Test notes', rating.testNotes],
+  ] as const) {
+    if (!items) continue;
+    if (!items.length) lines.push(`**${label}:** None listed.`);
+    for (const { test, position, text } of items)
+      lines.push(
+        `**${label}** (${formatText(test)}, ${formatText(position)}): ${formatText(text)}`,
+      );
+  }
+  if (rating.recommendedFeatures) {
+    if (!rating.recommendedFeatures.length) lines.push('**Recommended features:** None listed.');
+    for (const feature of rating.recommendedFeatures)
+      lines.push(
+        `**Recommended feature:** ${formatText(feature.feature)} | Availability: ${formatText(feature.availability)} | NHTSA evaluation: ${formatText(feature.nhtsaEvaluation)}`,
+      );
+  }
+  return lines;
 }
 
 export function pluralize(count: number, singular: string, plural?: string): string {

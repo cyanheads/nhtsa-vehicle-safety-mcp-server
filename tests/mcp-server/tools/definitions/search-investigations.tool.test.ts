@@ -20,6 +20,7 @@ import { searchInvestigations } from '@/mcp-server/tools/definitions/search-inve
 import { getNhtsaService } from '@/services/nhtsa/nhtsa-service.js';
 import type { Investigation } from '@/services/nhtsa/types.js';
 import { firstText, readerText } from '../../../helpers/content.js';
+import { investigationList } from '../../../helpers/investigation-list.js';
 
 const mockService = { getInvestigations: vi.fn() };
 
@@ -820,6 +821,7 @@ describe('searchInvestigations — through the flat-file loader (#48, #51)', () 
     fetchMock.mockReset();
     fetchMock.mockRejectedValue(new Error('unmocked fetch'));
     fetchMock.mockImplementation(async (url: string) => {
+      if (new URL(url).pathname === '/investigations') return investigationList('EA21002');
       if (new URL(url).hostname !== 'static.nhtsa.gov') throw new Error('unmocked fetch');
       const text = rows.map((r) => r.join('\t')).join('\n');
       return new Response(zipSync({ 'FLAT_INV.txt': new TextEncoder().encode(text) }));
@@ -848,7 +850,10 @@ describe('searchInvestigations — through the flat-file loader (#48, #51)', () 
     expect(first.structuredContent).toMatchObject({ totalCount: 6 });
     expect(readerText(first.content)).toContain('Use offset=3 to retrieve the next page.');
     expect(readerText(second.content)).not.toContain('to retrieve the next page');
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(
+      fetchMock.mock.calls.filter(([url]) => new URL(url).pathname === '/investigations'),
+    ).toHaveLength(1);
   });
 
   it.each([
@@ -877,6 +882,7 @@ describe('searchInvestigations — through the flat-file loader (#48, #51)', () 
     async (args) => {
       const withBlankModel = [...rows, row('RQ24001', 'GMC', '', '2019', 'AIR BAGS', 'GM', '')];
       fetchMock.mockImplementation(async (url: string) => {
+        if (new URL(url).pathname === '/investigations') return investigationList('EA21002');
         if (new URL(url).hostname !== 'static.nhtsa.gov') throw new Error('unmocked fetch');
         const text = withBlankModel.map((r) => r.join('\t')).join('\n');
         return new Response(zipSync({ 'FLAT_INV.txt': new TextEncoder().encode(text) }));
@@ -1143,7 +1149,8 @@ describe('searchInvestigations — input validation', () => {
     expect(() => searchInvestigations.input.parse({ offset: -1 })).toThrow();
   });
 
-  it('rejects a status outside the O/C enum', () => {
+  it('rejects a status outside the O/C/U enum', () => {
+    expect(searchInvestigations.input.parse({ status: 'U' }).status).toBe('U');
     expect(() => searchInvestigations.input.parse({ status: 'open' })).toThrow();
     expect(() => searchInvestigations.input.parse({ status: 'o' })).toThrow();
     expect(searchInvestigations.input.parse({ status: 'O' }).status).toBe('O');

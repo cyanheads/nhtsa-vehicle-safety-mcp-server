@@ -12,6 +12,11 @@ vi.mock('@/services/nhtsa/nhtsa-service.js', () => ({
   initNhtsaService: vi.fn(),
 }));
 
+// HTTP-level fixtures in rating-details.test.ts exercise the supplemental lookup.
+vi.mock('@/services/nhtsa/rating-details.js', () => ({
+  supplementRatings: async (ratings: unknown[]) => ({ ratings }),
+}));
+
 import { getVehicleSafety } from '@/mcp-server/tools/definitions/get-vehicle-safety.tool.js';
 import { getNhtsaService } from '@/services/nhtsa/nhtsa-service.js';
 import type { Investigation } from '@/services/nhtsa/types.js';

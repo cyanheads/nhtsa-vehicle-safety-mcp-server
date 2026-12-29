@@ -10,6 +10,12 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import {
+  DOCUMENT_MAX_LIMIT,
+  documentFields,
+  documentInputs,
+  documentOptions,
+} from '@/mcp-server/tools/document-page.js';
+import {
   limitClampNotice,
   limitSchema,
   limitTooLargeMessage,
@@ -37,12 +43,10 @@ import {
   investigationTypeName,
   matchedModels,
 } from '@/services/nhtsa/investigation-match.js';
+import { investigationCloseDate } from '@/services/nhtsa/investigation-status.js';
 import { getNhtsaService } from '@/services/nhtsa/nhtsa-service.js';
-import {
-  documentIndex,
-  documentsSchema,
-  formatDocuments,
-} from '@/services/nhtsa/safety-documents.js';
+import { recordId } from '@/services/nhtsa/record-id.js';
+import { documentIndex, documentPage, formatDocuments } from '@/services/nhtsa/safety-documents.js';
 import {
   componentMatcher,
   localText,
@@ -107,7 +111,7 @@ export const searchInvestigations = tool('nhtsa_search_investigations', {
       .string()
       .optional()
       .describe(
-        'Exact NHTSA investigation ID (e.g. "EA23003"), case-insensitive. Fetches one record with its full summary when available. Mutually exclusive with every other filter.',
+        'One exact NHTSA investigation ID (e.g. "EA23-003"), ignoring case, spaces and dashes. Fetches the full summary when available. Mutually exclusive with investigation search filters.',
       ),
     query: z
       .string()
@@ -147,10 +151,10 @@ export const searchInvestigations = tool('nhtsa_search_investigations', {
         'Filter by ODI investigation type, as a code or a name, ignoring case. The code is the leading letters of the NHTSA ID: "PE" (Preliminary Evaluation), "EA" (Engineering Analysis), "DP" (Defect Petition), "RQ" (Recall Query), "AQ" (Audit Query), and codes without a name such as "SQ", "EQ", "RP", "ID", "TA", and "C". A name matches whole ("Preliminary Evaluation", not "Preliminary"). A value that is neither returns no investigations, with a notice listing the accepted codes and names.',
       ),
     status: z
-      .enum(['O', 'C'])
+      .enum(['O', 'C', 'U'])
       .optional()
       .describe(
-        'Filter by the first row’s close date. "O" means no close date reported (status unknown), "C" means closed. Omit to include both.',
+        'C selects investigations with a bulk close date. Of the rest, O selects those NHTSA lists as open and U selects the others. If the open list is unavailable, O selects all without a close date and U returns none. Omit to include all.',
       ),
     openDateRange: dateRangeSchema
       .optional()
@@ -160,8 +164,9 @@ export const searchInvestigations = tool('nhtsa_search_investigations', {
     closeDateRange: dateRangeSchema
       .optional()
       .describe(
-        'Inclusive closed-date bounds in calendar-valid YYYY-MM-DD. Active bounds exclude investigations without a usable close date (status "O").',
+        'Inclusive closed-date bounds in calendar-valid YYYY-MM-DD. Active bounds exclude investigations without a bulk close date (O and U).',
       ),
+    ...documentInputs.shape,
     includeDocuments: z
       .boolean()
       .optional()
@@ -198,19 +203,19 @@ export const searchInvestigations = tool('nhtsa_search_investigations', {
         z
           .object({
             nhtsaId: z.string().optional().describe('NHTSA investigation ID'),
-            documents: documentsSchema.optional(),
+            ...documentFields,
             investigationType: z.string().optional().describe('Investigation type code'),
             investigationTypeName: z.string().optional().describe('Investigation type name'),
             status: z
               .string()
               .optional()
               .describe(
-                'Derived from the first row for this ID. "O" means no close date was reported and the current status is unknown. "C" means closed.',
+                'C means closed. O means listed open, or status unknown when the open list is unavailable. U means no close date and absent from the open list. An exact nhtsaId lookup checks U for a close date in the details.',
               ),
             statusName: z
               .string()
               .optional()
-              .describe('“Closed” or “No close date reported (status unknown)”'),
+              .describe('Open, Closed, or the reason the current status is unknown.'),
             makes: z.array(z.string()).optional().describe('Associated vehicle makes'),
             models: z.array(z.string()).optional().describe('Associated vehicle models'),
             years: z
@@ -253,7 +258,9 @@ export const searchInvestigations = tool('nhtsa_search_investigations', {
             closeDate: z
               .string()
               .optional()
-              .describe('Date investigation closed (YYYY-MM-DD), if closed'),
+              .describe(
+                'Bulk close date (YYYY-MM-DD) or the US Eastern date from NHTSA details on an exact lookup.',
+              ),
             recallCampaigns: z
               .array(z.string())
               .optional()
@@ -276,7 +283,7 @@ export const searchInvestigations = tool('nhtsa_search_investigations', {
       .string()
       .optional()
       .describe(
-        'Guidance for unmatched filters, unknown investigationType, pages past the end, clamped limits and omitted summaries. Identifies unavailable documents or a document request without an ID. Includes the last successful load time when investigation data is stale.',
+        'Guidance for unmatched filters, unknown investigationType, pages past the end, clamped limits and omitted summaries. Identifies unavailable status data or documents and document requests without an ID. Includes the last successful load time when investigation data is stale.',
       ),
   },
   enrichmentTrailer: {
@@ -308,19 +315,18 @@ export const searchInvestigations = tool('nhtsa_search_investigations', {
     {
       reason: 'limit_too_large',
       code: JsonRpcErrorCode.ValidationError,
-      when: `limit exceeds the ${PAGE.maxLimit}-row page maximum on a server set to reject an over-maximum limit rather than lower it.`,
+      when: `limit exceeds ${PAGE.maxLimit} rows or documentLimit exceeds ${DOCUMENT_MAX_LIMIT} links on a server set to reject over-maximum limits.`,
       recovery: `Request a limit of ${PAGE.maxLimit} or less and page through the rest with offset.`,
     },
   ],
 
   async handler(input, ctx) {
-    const deadline =
-      input.includeDocuments && input.nhtsaId ? AbortSignal.timeout(45_000) : undefined;
+    const deadline = input.nhtsaId ? AbortSignal.timeout(45_000) : undefined;
     const svc = getNhtsaService();
     const offset = input.offset ?? 0;
     input = {
       ...input,
-      nhtsaId: input.nhtsaId?.trim() || undefined,
+      nhtsaId: recordId(input.nhtsaId),
       query: localText(input.query ?? '').trim() || undefined,
       make: localText(input.make ?? '').trim() || undefined,
       model: localText(input.model ?? '').trim() || undefined,
@@ -361,6 +367,7 @@ export const searchInvestigations = tool('nhtsa_search_investigations', {
 
     // The service hands the records over newest-opened first; every filter below keeps that order.
     const notices: string[] = [];
+    const options = documentOptions(ctx, PAGE.tool, input, input.nhtsaId, notices);
     const loaded = await svc.getInvestigations(
       ctx.signal,
       (notice) => notices.push(notice),
@@ -446,6 +453,10 @@ export const searchInvestigations = tool('nhtsa_search_investigations', {
       } else if (type && !typeCodes.includes(type.code)) {
         // An unknown type alone explains the empty result: the other filters never come into it.
         notices.push(unrecognizedTypeNotice(type.value, typeCodes));
+      } else if (closeDateRange && (input.status === 'O' || input.status === 'U')) {
+        notices.push(
+          `Status ${input.status} only selects investigations without a bulk close date. Omit closeDateRange or use status C to search by close date.`,
+        );
       } else if (appliedFilters.length === 0) {
         notices.push(
           'No investigations found. This is unexpected — the investigations dataset should contain thousands of records.',
@@ -464,13 +475,20 @@ export const searchInvestigations = tool('nhtsa_search_investigations', {
       if (!terms.length) notices.push('Supply words in query. Quotation marks alone cannot match.');
       else if (terms.length > 1) notices.push('Try fewer terms in query.');
     }
-    let documents: z.infer<typeof documentsSchema> | undefined;
-    if (input.includeDocuments && !input.nhtsaId) {
-      notices.push('Use includeDocuments with nhtsaId to list documents for one investigation.');
-    } else if (deadline && input.nhtsaId && page.length) {
+    let documents: ReturnType<typeof documentPage>;
+    const exact = page[0];
+    if (deadline && input.nhtsaId && exact && (options || exact.status === 'U')) {
       const id = input.nhtsaId.toUpperCase();
-      documents = (await documentIndex('investigations', id, ctx.signal, deadline)).get(id);
-      if (!documents) notices.push(`NHTSA documents could not be loaded for ${id}.`);
+      const record = (await documentIndex('investigations', id, ctx.signal, deadline)).get(id);
+      if (exact.status === 'U') {
+        const closeDate = investigationCloseDate(record?.dateClosed);
+        if (closeDate) page[0] = { ...exact, closeDate, status: 'C' };
+        else
+          notices.push(
+            `NHTSA investigation details did not provide a verifiable close date for ${id}. Its status remains unknown.`,
+          );
+      }
+      if (options) documents = documentPage(record, id, options, notices);
     }
     if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
 
@@ -481,13 +499,13 @@ export const searchInvestigations = tool('nhtsa_search_investigations', {
       limit,
       investigations: page.map((i) => ({
         nhtsaId: i.nhtsaId,
-        ...(documents && { documents }),
+        ...documents,
         investigationType: i.investigationType,
         investigationTypeName: i.investigationType
           ? investigationTypeName(i.investigationType)
           : undefined,
         status: i.status,
-        statusName: i.status ? investigationStatusName(i.status) : undefined,
+        statusName: i.status ? investigationStatusName(i.status, i.listedOpen) : undefined,
         makes: i.makes && i.makes.length > 0 ? i.makes : undefined,
         models: i.models && i.models.length > 0 ? i.models : undefined,
         years: i.years && i.years.length > 0 ? i.years : undefined,
@@ -497,7 +515,7 @@ export const searchInvestigations = tool('nhtsa_search_investigations', {
         subject: i.subject,
         ...(omitSummaries || i.summary === undefined ? {} : { summary: i.summary }),
         openDate: i.openDate,
-        closeDate: i.closeDate,
+        ...(i.closeDate && { closeDate: i.closeDate }),
         recallCampaigns: i.recallCampaigns,
       })),
     };
@@ -552,7 +570,8 @@ export const searchInvestigations = tool('nhtsa_search_investigations', {
       if (i.recallCampaigns && i.recallCampaigns.length > 0)
         lines.push(`**Recall Campaigns:** ${list(i.recallCampaigns, ', ')}`);
       if (i.summary) lines.push(`\n${escapeMarkdownInline(i.summary)}`);
-      if (i.documents) lines.push(...formatDocuments(i.documents));
+      if (i.documents)
+        lines.push(...formatDocuments(i.documents, i.documentCount, i.documentTotal));
       lines.push('');
     }
 

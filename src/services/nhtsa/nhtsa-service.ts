@@ -10,12 +10,16 @@ import { serviceUnavailable, timeout, validationError } from '@cyanheads/mcp-ts-
 import { httpErrorFromResponse } from '@cyanheads/mcp-ts-core/utils';
 
 import { ComplaintCache } from './complaint-cache.js';
+import { createCrashReportCache } from './crash-reports.js';
 import {
   type BoundedLoad,
+  FLAT_FILE_CACHE_TTL_MS,
   FlatFileCache,
   type FlatFileRow,
   type ReadFlatFile,
 } from './flat-file.js';
+import { openInvestigations } from './investigation-status.js';
+import { groupProductYears } from './product-years.js';
 import { loadRecallCompletion } from './recall-completion.js';
 import {
   loadRecallIndex,
@@ -65,13 +69,13 @@ const RETRY_BASE_MS = 1000;
 const REQUEST_TIMEOUT_MS = 30_000;
 // Allow retries past one attempt while leaving time for clients with a 60 s deadline.
 const COMPLAINT_DOWNLOAD_TIMEOUT_MS = 45_000;
-/** The flat files refresh daily. */
-const FLAT_FILE_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 /**
  * A shared load can outlive its callers but not this deadline, which spans the wait for the
  * flat-file load slot, the download, and the parse together. The two recall files share one.
  */
 const FLAT_FILE_LOAD_TIMEOUT_MS = 120_000;
+/** Investigations loaded without NHTSA's open list have unknown statuses, so they expire early. */
+const OPEN_LIST_RECHECK_MS = 10 * 60 * 1000;
 
 /** VPIC serves GetManufacturerDetails 100 records per page. */
 const VPIC_MANUFACTURER_PAGE_SIZE = 100;
@@ -131,6 +135,14 @@ function distinctNames(values: Array<string | undefined>): string[] {
   return [...new Set(values.flatMap((value) => normalizeOptionalString(value) ?? []))];
 }
 
+/** An unreadable list cannot establish that the requested spelling had no matches. */
+function makeRows<T>(data: NhtsaResponse<T> & { count?: number }): T[] {
+  const rows = data?.results ?? data?.Results;
+  if (!Array.isArray(rows) || (!rows.length && (data.Count || data.count)))
+    throw serviceUnavailable('NHTSA returned an incomplete vehicle list. Retry the request.');
+  return rows;
+}
+
 /** Preserve numeric values only when the upstream actually provided them. */
 function normalizeOptionalNumber(value?: number | null): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
@@ -163,10 +175,7 @@ const EPOCH_PLACEHOLDER_DATES = new Set(['1969-12-31', '1970-01-01']);
  */
 const PLACEHOLDER_YEAR_PREFIX = '1901-';
 
-/**
- * NHTSA writes "9999" where no model year applies — every equipment (`…E…`) and tire
- * (`…T…`) row, and any such row mixed into a vehicle campaign. Treated as missing.
- */
+/** NHTSA uses 9999 for an inapplicable year, including parts listed alongside dated vehicles. */
 const MODEL_YEAR_NOT_APPLICABLE = 9999;
 
 /** ISO YYYY-MM-DD, the only shape the ordering comparisons below are valid on. */
@@ -291,12 +300,16 @@ function isEmptyResultEnvelope(body: unknown): boolean {
 type FetchInit = Omit<RequestInit, 'signal'> & { signal?: AbortSignal | undefined };
 
 export class NhtsaService {
+  readonly crashReports = createCrashReportCache();
   private readonly complaints = new ComplaintCache();
   private readonly investigations = new FlatFileCache({
     label: 'NHTSA investigations data',
-    load: loadInvestigations,
+    load: (read, _inSlot, deadline) =>
+      loadInvestigations(read, deadline, (params, signal) =>
+        this.fetchJson<unknown>(`${NHTSA_API}/investigations?${params}`, { signal }),
+      ),
     timeoutMs: FLAT_FILE_LOAD_TIMEOUT_MS,
-    ttlMs: FLAT_FILE_CACHE_TTL_MS,
+    ttlMs: ({ statusNotice }) => (statusNotice ? OPEN_LIST_RECHECK_MS : FLAT_FILE_CACHE_TTL_MS),
   });
   private readonly recallFiles = new FlatFileCache({
     label: 'NHTSA recall data',
@@ -314,7 +327,21 @@ export class NhtsaService {
 
   // ── HTTP ─────────────────────────────────────────────────────────
 
+  /** A lapsed deadline carries the runtime's message, which never names NHTSA. */
   private async fetchJson<T>(url: string, init?: FetchInit): Promise<T> {
+    try {
+      return await this.requestJson<T>(url, init);
+    } catch (error) {
+      if (!(error instanceof DOMException && error.name === 'TimeoutError')) throw error;
+      throw timeout(
+        'NHTSA did not respond in time. Retry the request.',
+        { endpoint: new URL(url).pathname },
+        { cause: error },
+      );
+    }
+  }
+
+  private async requestJson<T>(url: string, init?: FetchInit): Promise<T> {
     const signal = init?.signal ?? undefined;
     let lastError: Error | undefined;
     const endpoint = new URL(url).pathname;
@@ -426,7 +453,7 @@ export class NhtsaService {
       `${NHTSA_API}/recalls/recallsByVehicle?${params}`,
       { signal },
     );
-    return (data.results ?? []).map(normalizeRecallByVehicle);
+    return makeRows(data).map(normalizeRecallByVehicle);
   }
 
   /**
@@ -523,7 +550,7 @@ export class NhtsaService {
       `${NHTSA_API}/products/vehicle/models?${params}`,
       { signal },
     );
-    return distinctNames((data.results ?? []).map((r) => r.model));
+    return distinctNames(makeRows(data).map((r) => r.model));
   }
 
   // ── Safety Ratings ───────────────────────────────────────────────
@@ -538,7 +565,7 @@ export class NhtsaService {
       `${NHTSA_API}/SafetyRatings/modelyear/${modelYear}/make/${encodeURIComponent(make)}`,
       { signal },
     );
-    return distinctNames((data.Results ?? []).map((r) => r.Model));
+    return distinctNames(makeRows(data).map((r) => r.Model));
   }
 
   /** Get NCAP vehicle variants for a make/model/year. */
@@ -560,7 +587,7 @@ export class NhtsaService {
       `${NHTSA_API}/SafetyRatings/modelyear/${modelYear}/make/${encodeURIComponent(make)}/model/${modelPath}`,
       { signal },
     );
-    return (data.Results ?? [])
+    return makeRows(data)
       .filter((r): r is RawSafetyRatingVariant & { VehicleId: number } => r.VehicleId != null)
       .map((r) => ({
         vehicleId: r.VehicleId,
@@ -582,7 +609,7 @@ export class NhtsaService {
 
   // ── VIN Decode ───────────────────────────────────────────────────
 
-  /** Decode a single VIN via VPIC. Returns null when VPIC returns an empty Results[]. */
+  /** A successful empty lookup has no row. An explicit year refusal carries a VPIC message. */
   async decodeVin(
     vin: string,
     modelYear?: number,
@@ -594,7 +621,7 @@ export class NhtsaService {
       { signal },
     );
     const raw = data.Results[0];
-    if (!raw) return null;
+    if (!raw) return yearRefusal(vin, modelYear, data.Message) ?? null;
     return normalizeDecodedVin(raw, vin);
   }
 
@@ -619,7 +646,14 @@ export class NhtsaService {
         signal,
       },
     );
-    return data.Results.map((result, index) => normalizeDecodedVin(result, entries[index]?.vin));
+    return data.Results.map((result, index) => {
+      const entry = entries[index];
+      if (entry) {
+        const refusal = yearRefusal(entry.vin, entry.modelYear, result.ErrorCode);
+        if (refusal) return refusal;
+      }
+      return normalizeDecodedVin(result, entry?.vin);
+    });
   }
 
   // ── Investigations ───────────────────────────────────────────────
@@ -630,13 +664,14 @@ export class NhtsaService {
    */
   async getInvestigations(
     signal?: AbortSignal,
-    onStale?: (notice: string) => void,
+    onNotice?: (notice: string) => void,
     onModified?: (modifiedAt: string) => void,
   ): Promise<Investigation[]> {
-    const { records, investigationsFileModifiedAt } = await this.investigations.get(
+    const { records, investigationsFileModifiedAt, statusNotice } = await this.investigations.get(
       signal,
-      onStale,
+      onNotice,
     );
+    if (statusNotice) onNotice?.(statusNotice);
     if (investigationsFileModifiedAt) onModified?.(investigationsFileModifiedAt);
     return records;
   }
@@ -648,7 +683,9 @@ export class NhtsaService {
    */
   async getInvestigationsWithin(
     signal?: AbortSignal,
-  ): Promise<BoundedLoad<Investigation[]> & { investigationsFileModifiedAt?: string }> {
+  ): Promise<
+    BoundedLoad<Investigation[]> & { investigationsFileModifiedAt?: string; statusNotice?: string }
+  > {
     const result = await this.investigations.getWithin(REQUEST_TIMEOUT_MS, signal);
     if (result.kind !== 'ready') return result;
     const { records, ...metadata } = result.value;
@@ -677,7 +714,7 @@ export class NhtsaService {
     const data = await this.fetchJson<
       VpicResponse<{ Make_ID: number; Make_Name: string; Model_ID: number; Model_Name: string }>
     >(url, { signal });
-    return data.Results.map((r) => ({
+    return makeRows(data).map((r) => ({
       modelId: r.Model_ID,
       modelName: r.Model_Name,
       makeId: r.Make_ID,
@@ -693,14 +730,16 @@ export class NhtsaService {
       signal,
     });
     const seen = new Set<number>();
-    return data.Results.filter((r) => {
-      if (seen.has(r.VehicleTypeId)) return false;
-      seen.add(r.VehicleTypeId);
-      return true;
-    }).map((r) => ({
-      vehicleTypeId: r.VehicleTypeId,
-      vehicleTypeName: r.VehicleTypeName,
-    }));
+    return makeRows(data)
+      .filter((r) => {
+        if (seen.has(r.VehicleTypeId)) return false;
+        seen.add(r.VehicleTypeId);
+        return true;
+      })
+      .map((r) => ({
+        vehicleTypeId: r.VehicleTypeId,
+        vehicleTypeName: r.VehicleTypeName,
+      }));
   }
 
   /**
@@ -785,26 +824,19 @@ function normalizeModelYear(value?: string): number | undefined {
   return year;
 }
 
-/**
- * Collapse the campaign row set into the distinct entries it covers, preserving upstream
- * order. Equipment and tire rows name the part rather than a vehicle — they carry a make
- * and model with no usable model year, and are kept. Rows carrying none of the three
- * contribute nothing.
- */
+/** Keep named parts without a model year, including those interleaved with dated vehicles. */
 function collapseAffectedVehicles(rows: RawRecallCampaignDirect[]): AffectedVehicle[] {
-  const seen = new Set<string>();
-  const vehicles: AffectedVehicle[] = [];
-  for (const row of rows) {
+  const products = rows.flatMap((row) => {
     const make = normalizeOptionalString(row.Make);
     const model = normalizeOptionalString(row.Model);
-    const modelYear = normalizeModelYear(row.ModelYear);
-    if (make === undefined && model === undefined && modelYear === undefined) continue;
-    const key = `${make ?? ''}|${model ?? ''}|${modelYear ?? ''}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    vehicles.push(omitUndefined({ make, model, modelYear }));
-  }
-  return vehicles;
+    const year = normalizeModelYear(row.ModelYear);
+    if (make === undefined && model === undefined && year === undefined) return [];
+    return [{ product: omitUndefined({ make, model }), year }];
+  });
+  return groupProductYears(products).map(({ years, ...product }) => ({
+    ...product,
+    modelYears: years,
+  }));
 }
 
 /**
@@ -895,6 +927,14 @@ function normalizeComplaint(r: z.infer<typeof complaintRow>, modelYear?: number)
   });
 }
 
+/** NHTSA also sends zero placeholders on older vehicles that have stars. */
+function rolloverScore(rating?: string, probability?: number) {
+  const stars = normalizeOptionalString(rating);
+  if (!stars || stars === 'Not Rated') return;
+  const measured = normalizeOptionalNumber(probability);
+  return { rating: stars, ...(measured && { probability: measured }) };
+}
+
 function normalizeSafetyRating(r: RawSafetyRating): SafetyRating {
   if (r.VehicleId == null) {
     throw new Error('Safety rating response missing VehicleId');
@@ -916,18 +956,14 @@ function normalizeSafetyRating(r: RawSafetyRating): SafetyRating {
   );
   const barrierOverall = normalizeOptionalString(r['sideBarrierRating-Overall']);
   const pole = normalizeOptionalString(r.SidePoleCrashRating);
-  const rolloverRating = normalizeOptionalString(r.RolloverRating);
-  /**
-   * NHTSA pairs an untested rollover result with `RolloverPossibility: 0.0`, which is a
-   * placeholder rather than a measurement — rated vehicles always report a nonzero
-   * probability. Keep the value only when the vehicle carries a real rollover rating so a
-   * never-tested vehicle is not reported as having zero rollover risk.
-   */
-  const rolloverProbability =
-    rolloverRating && rolloverRating !== 'Not Rated'
-      ? normalizeOptionalNumber(r.RolloverPossibility)
-      : undefined;
+  const primary = rolloverScore(r.RolloverRating, r.RolloverPossibility);
+  const secondary = rolloverScore(r.RolloverRating2, r.RolloverPossibility2);
+  const unrated =
+    normalizeOptionalString(r.RolloverRating) ?? normalizeOptionalString(r.RolloverRating2);
   const dynamicTipResult = normalizeOptionalString(r.dynamicTipResult);
+  const make = normalizeOptionalString(r.Make);
+  const model = normalizeOptionalString(r.Model);
+  const modelYear = normalizeOptionalNumber(r.ModelYear);
   const electronicStabilityControl = normalizeOptionalString(r.NHTSAElectronicStabilityControl);
   const forwardCollisionWarning = normalizeOptionalString(r.NHTSAForwardCollisionWarning);
   const laneDepartureWarning = normalizeOptionalString(r.NHTSALaneDepartureWarning);
@@ -937,6 +973,7 @@ function normalizeSafetyRating(r: RawSafetyRating): SafetyRating {
 
   return {
     vehicleId: r.VehicleId,
+    ...(make && model && modelYear && { lookup: { make, model, modelYear } }),
     ...omitUndefined({
       vehicleDescription,
       overallRating,
@@ -958,17 +995,27 @@ function normalizeSafetyRating(r: RawSafetyRating): SafetyRating {
       barrierOverall,
       pole,
     }),
-    rollover: omitUndefined({
-      rating: rolloverRating,
-      probability: rolloverProbability,
-      dynamicTipResult,
-    }),
+    rollover: {
+      ...(primary ?? secondary ?? omitUndefined({ rating: unrated })),
+      ...(primary && secondary && { twoWheelDrive: secondary }),
+      ...(dynamicTipResult && { dynamicTipResult }),
+    },
     adasFeatures: omitUndefined({
       electronicStabilityControl,
       forwardCollisionWarning,
       laneDepartureWarning,
     }),
   };
+}
+
+/** VPIC puts the same rejection in the single response's Message and the batch row's ErrorCode. */
+function yearRefusal(
+  vin: string,
+  year: number | undefined,
+  message: string | undefined,
+): DecodedVin | undefined {
+  if (!year || year >= 1981 || !message?.trim().startsWith('ERROR:')) return;
+  return { vin, modelYear: String(year), errorText: message.trim() };
 }
 
 function normalizeDecodedVin(r: RawVpicDecodedVin, fallbackVin?: string): DecodedVin {
@@ -1078,12 +1125,25 @@ interface InvestigationDraft {
  * cache holds them newest-opened first: `openDate` descending, `nhtsaId` descending within a
  * day, records with no open date last. Each record's `years` is ascending.
  */
-async function loadInvestigations(read: ReadFlatFile) {
+async function loadInvestigations(
+  read: ReadFlatFile,
+  deadline: AbortSignal,
+  fetchPage: Parameters<typeof openInvestigations>[0],
+) {
   const grouped = new Map<string, InvestigationDraft>();
-  const investigationsFileModifiedAt = await read(ODI_FLAT_INV_URL, (row) =>
-    mergeFlatInvRow(row, grouped),
-  );
-  const investigations = Array.from(grouped.values(), ({ record }) => {
+  // The optional list must neither hold the bulk slot nor wait behind a large archive.
+  const status = new AbortController();
+  // Leave time for the profile's 30-second wait to return the bulk result on list failure.
+  const statusDeadline = AbortSignal.any([deadline, status.signal, AbortSignal.timeout(20_000)]);
+  const [open, investigationsFileModifiedAt] = await Promise.all([
+    openInvestigations(fetchPage, statusDeadline),
+    read(ODI_FLAT_INV_URL, (row) => mergeFlatInvRow(row, grouped)),
+  ]).finally(() => status.abort());
+  const investigations = Array.from(grouped, ([id, { record }]) => {
+    if (!record.closeDate && open) {
+      if (open.has(id.toUpperCase())) record.listedOpen = true;
+      else record.status = 'U';
+    }
     record.years.sort((a, b) => a - b);
     return record;
   });
@@ -1093,6 +1153,10 @@ async function loadInvestigations(read: ReadFlatFile) {
   );
   return {
     records: investigations,
+    ...(!open && {
+      statusNotice:
+        'NHTSA’s open list was unavailable or incomplete. O includes every investigation without a bulk close date, so its status is unknown. U returns no rows. Use O to find investigations without a close date.',
+    }),
     ...(investigationsFileModifiedAt && { investigationsFileModifiedAt }),
   };
 }

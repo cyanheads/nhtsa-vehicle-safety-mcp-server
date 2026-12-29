@@ -869,6 +869,119 @@ describe('searchComplaints — filing dates (#69)', () => {
   });
 });
 
+describe('searchComplaints — incident dates (#104)', () => {
+  const rows = [
+    complaint({ odiNumber: 1, dateOfIncident: '2021-01-03', numberOfInjuries: 2 }),
+    complaint({
+      odiNumber: 2,
+      dateOfIncident: '2021-01-02',
+      dateComplaintFiled: '2021-02-03',
+      fire: true,
+    }),
+    complaint({ odiNumber: 3, dateOfIncident: '2021-01-01' }),
+    complaint({ odiNumber: 4, dateOfIncident: undefined }),
+    complaint({ odiNumber: 5, dateOfIncident: '2021-02-29' }),
+    complaint({
+      odiNumber: 6,
+      dateOfIncident: undefined,
+      unreliableIncidentDate: { reported: '1016-01-01', reason: 'predates_model_year' },
+    }),
+    complaint({ odiNumber: 7, dateOfIncident: undefined, dateComplaintFiled: undefined }),
+    complaint({ odiNumber: 8, dateOfIncident: undefined, components: 'AIR BAGS' }),
+  ];
+  const filters = { ...CAMRY, component: 'engine', dateRange: { after: '2021-02-01' } };
+  beforeEach(() => {
+    mockService.getComplaintsByVehicle.mockResolvedValue(rows);
+  });
+
+  it('keeps undated and contradicted reports without incident bounds', async () => {
+    const result = await runToolContract(searchComplaints, filters);
+    expect(result.structuredContent).toMatchObject({
+      totalCount: 6,
+      notice: 'Excluded 1 complaint with an unknown filing date.',
+    });
+    expect(readerText(result.content)).toContain('Unreliable (predates_model_year)');
+  });
+
+  it.each([0, 1, 2])(
+    'filters filings then incidents before aggregation at offset %i',
+    async (offset) => {
+      const result = await runToolContract(searchComplaints, {
+        ...filters,
+        query: 'Issue',
+        incidentDateRange: { after: ' 2021-01-02 ', before: '2021-01-03' },
+        limit: 1,
+        offset,
+      });
+      const echo =
+        'Toyota Camry 2020 component=engine query=Issue dateRange(after=2021-02-01) incidentDateRange(after=2021-01-02, before=2021-01-03)';
+      const excluded =
+        'Excluded 1 complaint with an unknown filing date. Excluded 2 complaints with unknown incident dates. Excluded 1 complaint with an unreliable incident date.';
+      expect(result.structuredContent).toMatchObject({
+        totalCount: 2,
+        injuryCount: 2,
+        fireCount: 1,
+        effectiveQuery: echo,
+        notice: expect.stringContaining(excluded),
+        componentBreakdown: [{ component: 'ENGINE', count: 2, fireCount: 1, injuryCount: 2 }],
+        complaints: offset === 2 ? [] : [{ odiNumber: 2 - offset }],
+      });
+      const text = readerText(result.content);
+      expect(text).toContain(echo);
+      expect(text).toContain(excluded);
+      expect(text).toContain('ENGINE: 2 complaints (0 crashes, 1 fire, 2 injuries');
+      expect(text).toContain(offset === 2 ? 'try a smaller offset' : `#${2 - offset} —`);
+    },
+  );
+
+  it.each([
+    [{ after: ' ', before: '' }, 6],
+    [{ before: '2021-01-02' }, 2],
+    [{ after: '2021-01-03' }, 1],
+    [{ after: '2021-01-02', before: '2021-01-02' }, 1],
+  ] as const)('applies inclusive bounds %j', async (incidentDateRange, count) => {
+    const result = await runToolContract(searchComplaints, { ...filters, incidentDateRange });
+    expect(result.structuredContent).toMatchObject({ totalCount: count });
+    const text = readerText(result.content);
+    expect(text).toContain(`${count} complaint(s)`);
+    if (count === 6) expect(text).not.toContain('incidentDateRange');
+  });
+
+  it.each([
+    [{ component: 'WHEELS' }, 'none match the component filter'],
+    [{ dateRange: { after: '2021-02-04' } }, 'filing date range'],
+    [{ severity: ['fire'] }, 'incident date range'],
+    [{ component: 'AIR BAGS' }, 'Omit incidentDateRange'],
+  ] satisfies [Partial<z.input<typeof searchComplaints.input>>, string][])(
+    'explains which filter ran out for %j',
+    async (extra, guidance) => {
+      const result = await runToolContract(searchComplaints, {
+        ...filters,
+        ...extra,
+        incidentDateRange: { before: '2020-12-31' },
+      });
+      expect(result.structuredContent).toMatchObject({
+        totalCount: 0,
+        notice: expect.stringContaining(guidance),
+      });
+      expect(readerText(result.content)).toContain(guidance);
+    },
+  );
+
+  it.each([
+    [{ before: '2021-02-29' }, 'invalid_date'],
+    [{ after: '2021-01-03', before: '2021-01-02' }, 'inverted_date_range'],
+  ] as const)('rejects incident bounds %j before fetching', async (incidentDateRange, reason) => {
+    const result = await runToolContract(searchComplaints, { ...filters, incidentDateRange });
+    expect(mockService.getComplaintsByVehicle).not.toHaveBeenCalled();
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason, recovery: { hint: expect.any(String) } } },
+    });
+    expect(readerText(result.content)).toContain(reason);
+    expect(readerText(result.content)).toContain('incidentDateRange');
+  });
+});
+
 /** `count` complaints filed a day apart, so the date-descending page runs odiNumber count-1 → 0. */
 function filedDaily(count: number) {
   return Array.from({ length: count }, (_, i) =>

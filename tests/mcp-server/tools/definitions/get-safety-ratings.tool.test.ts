@@ -11,6 +11,11 @@ vi.mock('@/services/nhtsa/nhtsa-service.js', () => ({
   initNhtsaService: vi.fn(),
 }));
 
+// HTTP-level fixtures in rating-details.test.ts exercise the supplemental lookup.
+vi.mock('@/services/nhtsa/rating-details.js', () => ({
+  supplementRatings: async (ratings: unknown[]) => ({ ratings }),
+}));
+
 import { getSafetyRatings } from '@/mcp-server/tools/definitions/get-safety-ratings.tool.js';
 import { getNhtsaService } from '@/services/nhtsa/nhtsa-service.js';
 import { firstText, readerText } from '../../../helpers/content.js';
@@ -276,7 +281,11 @@ describe('getSafetyRatings — upstream text renders as itself (#59)', () => {
 
     const result = await runToolContract(getSafetyRatings, { vehicleId: 14720 });
 
-    expect(result.structuredContent).toEqual({ ratings: [rating] });
+    expect(result.structuredContent).toEqual({
+      ratings: [rating],
+      effectiveQuery: 'vehicleId=14720',
+    });
+    expect(readerText(result.content)).toContain('effectiveQuery: vehicleId=14720');
     const { frontalCrash: front, sideCrash: side, rollover, adasFeatures: adas } = rating;
     expect(readerText([result.content[0]!])).toBe(
       [

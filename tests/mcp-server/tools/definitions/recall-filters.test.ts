@@ -34,7 +34,7 @@ const fetch = vi.fn(
 );
 beforeEach(() => {
   initNhtsaService();
-  vi.stubGlobal('fetch', fetch.mockClear());
+  vi.stubGlobal('fetch', fetch.mockReset());
 });
 afterEach(() => vi.unstubAllGlobals());
 
@@ -97,17 +97,124 @@ it('distinguishes page overshoot, range exclusions and missing vehicle data', as
     readerText((await runToolContract(searchRecalls, { ...vehicle, limit: 1 })).content),
   ).toContain('dataset_models');
 });
-it.each([{ component: 'ENGINE' }, { advisory: 'do_not_drive' }] as const)(
-  'rejects lookup conflicts with %j',
+it.each([{ component: 'ENGINE' }, { advisory: 'do_not_drive' }, { query: '25S77' }] as const)(
+  'rejects campaign conflicts with %j',
   async (filter) => {
-    for (const lookup of [vehicle, { campaignNumber: '26V558000' }]) {
-      const r = await runToolContract(searchRecalls, { ...lookup, ...filter });
-      expect(r.structuredContent).toMatchObject({ error: { data: { reason: 'mode_conflict' } } });
-      expect(readerText(r.content)).toContain('Drop component and advisory');
-    }
+    const r = await runToolContract(searchRecalls, { campaignNumber: '26V558000', ...filter });
+    expect(r.structuredContent).toMatchObject({ error: { data: { reason: 'mode_conflict' } } });
+    expect(readerText(r.content)).toContain('Drop component, advisory and query');
     expect(fetch).not.toHaveBeenCalled();
   },
 );
+it('keeps blank filters on the vehicle lookup', async () => {
+  const result = await runToolContract(searchRecalls, { ...vehicle, component: ' ', query: ' ' });
+  expect(result.structuredContent).toMatchObject({
+    totalCount: 3,
+    effectiveQuery: 'Ford Explorer 2020',
+  });
+  expect(result.structuredContent).not.toHaveProperty('returned');
+});
+
+it('filters full vehicles using all components, hidden text, advisories and inclusive dates', async () => {
+  const records = [
+    ['25V488000', 'FRONT', 'Yes', 'No', '25S77', '20250701'],
+    ['25V488000', 'CAMERA', 'Yes', 'No', '25S77', '20250701'],
+    ['25V488001', 'CAMERA', 'Yes', 'No', '25S77', '20250702'],
+    ['25V488002', 'CAMERA', 'No', 'Yes', 'C11AB', '20250701'],
+  ].map(([id, component, drive, park, number, date]) => {
+    const fields = Array<string>(29).fill('');
+    Object.assign(fields, {
+      1: id,
+      2: 'FORD',
+      3: 'Explorer',
+      4: '2020',
+      5: number,
+      6: component,
+      7: 'Ford',
+      15: date,
+      19: 'Ford camera display',
+      27: drive,
+      28: park,
+    });
+    return fields.join('\t');
+  });
+  fetch.mockImplementation(
+    async () =>
+      new Response(zipSync({ 'recalls.txt': new TextEncoder().encode(records.join('\n')) }), {
+        headers: { 'Last-Modified': 'Tue, 01 Jul 2025 00:00:00 GMT' },
+      }),
+  );
+  const input = {
+    ...vehicle,
+    component: 'camera',
+    advisory: 'do_not_drive',
+    query: ' 25S77 Ford ',
+    dateRange: { before: '2025-07-01' },
+  } as const;
+  const result = await runToolContract(searchRecalls, input);
+  const effectiveQuery =
+    'make=FORD model=EXPLORER modelYear=2020 component=camera advisory=do_not_drive query=25S77 Ford dateRange(before=2025-07-01)';
+  expect(result.structuredContent).toMatchObject({
+    totalCount: 1,
+    returned: 1,
+    limit: 20,
+    effectiveQuery,
+    recallFilesModifiedAt: { post2010: '2025-07-01T00:00:00.000Z' },
+    recalls: [
+      {
+        campaignNumber: '25V488000',
+        component: 'FRONT | CAMERA',
+        manufacturerCampaignNumber: '25S77',
+      },
+    ],
+    notice: expect.stringContaining('includeSummary'),
+  });
+  expect(result.structuredContent).not.toHaveProperty('recalls.0.summary');
+  const text = readerText(result.content);
+  for (const value of [
+    effectiveQuery,
+    'Manufacturer campaign number: 25S77',
+    'includeSummary',
+    '2025-07-01T00:00:00.000Z',
+  ])
+    expect(text).toContain(value);
+  expect(text).not.toContain('Ford camera display');
+
+  const withText = await runToolContract(searchRecalls, {
+    ...vehicle,
+    advisory: 'park_outside',
+    includeSummary: true,
+  });
+  expect(withText.structuredContent).toMatchObject({
+    totalCount: 1,
+    recalls: [{ campaignNumber: '25V488002', summary: 'Ford camera display' }],
+  });
+  expect(readerText(withText.content)).toContain('Ford camera display');
+  const byNumber = await runToolContract(searchRecalls, { query: 'c11ab' });
+  expect(byNumber.structuredContent).toMatchObject({
+    totalCount: 1,
+    recalls: [{ campaignNumber: '25V488002' }],
+  });
+  expect(readerText(byNumber.content)).toContain('C11AB');
+  for (const query of ['""', 'nothing-here']) {
+    const miss = await runToolContract(searchRecalls, { ...vehicle, query });
+    expect(miss.structuredContent).toMatchObject({
+      totalCount: 0,
+      notice: expect.stringContaining('query'),
+    });
+    expect(readerText(miss.content)).toContain('Relax or remove');
+    expect(readerText(miss.content)).toContain('"recalls"');
+  }
+  const past = await runToolContract(searchRecalls, {
+    ...vehicle,
+    component: 'camera',
+    offset: 3,
+    limit: 51,
+  });
+  expect(past.structuredContent).toMatchObject({ totalCount: 3, returned: 0, limit: 50 });
+  expect(readerText(past.content)).toContain('smaller offset');
+});
+
 it('matches each component independently and intersects advisory, date and vehicle before paging', async () => {
   const records = [
     ['26V001000', 'FRONT', 'Yes', 'No'],
@@ -163,4 +270,19 @@ it('matches each component independently and intersects advisory, date and vehic
   });
   expect(miss.structuredContent).toMatchObject({ totalCount: 0 });
   expect(readerText(miss.content)).toContain('component and advisory');
+});
+
+it.each([
+  [{ query: '25V488000' }, 'Pass one as campaignNumber'],
+  [{ query: '""' }, 'Supply words in query'],
+  [{ query: 'stall' }, 'query can match text these rows leave out'],
+] as const)('explains what %j can and cannot match', async (args, guidance) => {
+  const row =
+    '1\t25V488000\tFORD\tEXPLORER\t2020\t\tENGINE\tFord\t\t\t\t1\t\t\t\t20250715\t\t\t\tEngine may stall.';
+  fetch.mockImplementation(
+    async () => new Response(zipSync({ 'records.txt': new TextEncoder().encode(row) })),
+  );
+  const r = await runToolContract(searchRecalls, args);
+  expect(r.structuredContent).toMatchObject({ notice: expect.stringContaining(guidance) });
+  expect(readerText(r.content)).toContain(guidance);
 });

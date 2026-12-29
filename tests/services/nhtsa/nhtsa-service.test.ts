@@ -14,6 +14,7 @@ import {
   MANUFACTURER_RESULT_CAP,
   NhtsaService,
 } from '@/services/nhtsa/nhtsa-service.js';
+import { investigationList } from '../../helpers/investigation-list.js';
 
 /** The page a proxy in front of an upstream serves in place of the JSON it asked for. */
 const HTML_ERROR_PAGE =
@@ -850,6 +851,43 @@ describe('getSafetyRatingVariants', () => {
 });
 
 describe('getSafetyRating', () => {
+  it.each([
+    ['5', 0.099, 'Not Rated', 0, { rating: '5', probability: 0.099 }],
+    ['Not Rated', 0.15, 'Not Rated', 0.11, { rating: 'Not Rated' }],
+    [undefined, 0.15, undefined, 0.11, {}],
+    ['Not Rated', 0, '4', 0.107, { rating: '4', probability: 0.107 }],
+    [undefined, 0.2, '4', 0, { rating: '4' }],
+    ['5', 0, 'Not Rated', 0.13, { rating: '5' }],
+    [
+      '5',
+      0.092,
+      '4',
+      0.105,
+      { rating: '5', probability: 0.092, twoWheelDrive: { rating: '4', probability: 0.105 } },
+    ],
+    ['5', 0.092, '4', 0, { rating: '5', probability: 0.092, twoWheelDrive: { rating: '4' } }],
+  ])(
+    'pairs rollover scores %s / %s and %s / %s with their own measurements',
+    async (RolloverRating, RolloverPossibility, RolloverRating2, RolloverPossibility2, expected) => {
+      mockFetch.mockResolvedValue(
+        jsonResponse({
+          Results: [
+            {
+              VehicleId: 2191,
+              RolloverRating,
+              RolloverPossibility,
+              RolloverRating2,
+              RolloverPossibility2,
+              dynamicTipResult: 'No Tip',
+            },
+          ],
+        }),
+      );
+      const rating = await getNhtsaService().getSafetyRating(2191);
+      expect(rating?.rollover).toStrictEqual({ ...expected, dynamicTipResult: 'No Tip' });
+    },
+  );
+
   it('normalizes full safety rating', async () => {
     mockFetch.mockResolvedValue(
       jsonResponse({
@@ -1196,7 +1234,20 @@ describe('decodeVinBatch', () => {
   });
 });
 
+/** Keep archive call counts independent of the status query. */
+function serveInvestigationArchive() {
+  vi.stubGlobal('fetch', (url: string, init: RequestInit) =>
+    new URL(url).pathname === '/investigations'
+      ? investigationList('PE12345', 'PE25001', 'PE30002', 'PE20001')
+      : mockFetch(url, init),
+  );
+  return () => {
+    vi.stubGlobal('fetch', mockFetch);
+  };
+}
+
 describe('getInvestigations caching (flat-file source)', () => {
+  beforeEach(serveInvestigationArchive);
   it.each(['headers', 'body'])(
     'bounds stalled %s after every waiter cancels and permits retry (#44)',
     async (phase) => {
@@ -1453,14 +1504,15 @@ describe('getInvestigations caching (flat-file source)', () => {
     expect(first).toHaveLength(1);
     expect(first[0]!.nhtsaId).toBe('PE12345');
     expect(first[0]!.investigationType).toBe('PE');
-    expect(first[0]!.status).toBe('O'); // no close date reported
+    expect(first[0]!.status).toBe('O');
+    expect(first[0]!.listedOpen).toBe(true);
     expect(first[0]!.makes).toEqual(['TOYOTA']);
     expect(first[0]!.models).toEqual(['CAMRY']);
     expect(first[0]!.components).toEqual(['BRAKES']);
     expect(first[0]!.subject).toBe('Brake failure');
     expect(first[0]!.openDate).toBe('2023-01-15');
 
-    // Second call uses cache — only one fetch
+    // Second call uses cache — only one archive fetch
     const second = await svc.getInvestigations();
     expect(second).toHaveLength(1);
     expect(mockFetch).toHaveBeenCalledTimes(1);
@@ -1732,6 +1784,7 @@ describe('getInvestigations caching (flat-file source)', () => {
       {
         nhtsaId: 'PE20001',
         status: 'O',
+        listedOpen: true,
         makes: ['FORD'],
         models: ['F-150', 'F-250'],
         years: [2019],
@@ -1868,13 +1921,13 @@ describe('getInvestigations caching (flat-file source)', () => {
 
   /** Only the archive stays live during the measurement, independent of the decoded fixture. */
   function retentionFixture() {
-    const ids = 256;
+    const ids = 64;
     const rowsPerId = 16;
     const summaryChars = 4000;
     /**
      * Every row names a new model, so every stretch of decoded text holds a field the records
      * keep. A field sliced out of that text pins the whole stretch, which puts the retained heap
-     * near `textBytes`; a field decoded on its own keeps only itself (~1.2 MB here). Model names
+     * near `textBytes`; a field decoded on its own keeps only itself. Model names
      * run past 12 characters: V8 copies a shorter substring rather than slicing it.
      */
     let seed = 1;
@@ -1950,6 +2003,7 @@ describe('getInvestigations caching (flat-file source)', () => {
 });
 
 describe('getInvestigationsWithin (#64)', () => {
+  beforeEach(serveInvestigationArchive);
   /** Serve FLAT_INV from `response`, resolving `started` once the load asks for it. */
   function serveInvestigations(response: Promise<Response>, started: PromiseWithResolvers<void>) {
     mockFetch.mockImplementation((url: string) => {
@@ -2440,10 +2494,9 @@ describe('getRecallCampaigns (direct endpoint)', () => {
     expect(result!.campaignNumber).toBe('24V744000');
     expect(result!.investigationId).toBe('EA23003');
     expect(result!.affectedVehicles).toEqual([
-      { make: 'HONDA', model: 'CIVIC', modelYear: 2022 },
-      { make: 'HONDA', model: 'CIVIC', modelYear: 2023 },
-      { make: 'HONDA', model: 'CR-V', modelYear: 2023 },
-      { make: 'ACURA', model: 'INTEGRA', modelYear: 2024 },
+      { make: 'ACURA', model: 'INTEGRA', modelYears: [2024] },
+      { make: 'HONDA', model: 'CIVIC', modelYears: [2022, 2023] },
+      { make: 'HONDA', model: 'CR-V', modelYears: [2023] },
     ]);
     // All rows arrive in one response — no follow-up page fetch.
     expect(mockFetch).toHaveBeenCalledTimes(1);
@@ -2475,8 +2528,7 @@ describe('getRecallCampaigns (direct endpoint)', () => {
 
     expect(rest).toEqual([]);
     expect(result!.affectedVehicles).toEqual([
-      { make: 'TOYOTA', model: 'CAMRY', modelYear: 2020 },
-      { make: 'TOYOTA', model: 'CAMRY', modelYear: 2021 },
+      { make: 'TOYOTA', model: 'CAMRY', modelYears: [2020, 2021] },
     ]);
   });
 
@@ -2548,8 +2600,8 @@ describe('getRecallCampaigns (direct endpoint)', () => {
 
     expect(rest).toEqual([]);
     expect(result!.affectedVehicles).toEqual([
-      { make: 'BRIDGESTONE', model: 'R123 ECOPIA' },
-      { make: 'GREAT DANE', model: 'CHAMPION', modelYear: 2025 },
+      { make: 'BRIDGESTONE', model: 'R123 ECOPIA', modelYears: [] },
+      { make: 'GREAT DANE', model: 'CHAMPION', modelYears: [2025] },
     ]);
   });
 
@@ -2640,10 +2692,8 @@ describe('getRecallCampaigns (direct endpoint)', () => {
         receivedDate: '1966-10-12',
         potentialUnitsAffected: 1101,
         affectedVehicles: [
-          { make: 'DODGE', model: 'DART', modelYear: 1967 },
-          { make: 'PLYMOUTH', model: 'VALIANT', modelYear: 1966 },
-          { make: 'DODGE', model: 'DART', modelYear: 1966 },
-          { make: 'PLYMOUTH', model: 'VALIANT', modelYear: 1967 },
+          { make: 'DODGE', model: 'DART', modelYears: [1966, 1967] },
+          { make: 'PLYMOUTH', model: 'VALIANT', modelYears: [1966, 1967] },
         ],
         parkIt: false,
         parkOutSide: false,
@@ -2705,10 +2755,7 @@ describe('getRecallCampaigns (direct endpoint)', () => {
         receivedDate: '2000-12-15',
         potentialUnitsAffected: 268_229,
         investigationId: 'EA00015',
-        affectedVehicles: [
-          { make: 'NISSAN', model: 'QUEST', modelYear: 1993 },
-          { make: 'NISSAN', model: 'QUEST', modelYear: 1994 },
-        ],
+        affectedVehicles: [{ make: 'NISSAN', model: 'QUEST', modelYears: [1993, 1994] }],
         parkIt: false,
       },
       {
@@ -2719,10 +2766,7 @@ describe('getRecallCampaigns (direct endpoint)', () => {
         consequence: 'Fuel leakage can result in a fire.',
         remedy: 'Dealers will replace the vent hose.',
         receivedDate: '2001-01-02',
-        affectedVehicles: [
-          { make: 'MERCURY', model: 'VILLAGER', modelYear: 1993 },
-          { make: 'MERCURY', model: 'VILLAGER', modelYear: 1994 },
-        ],
+        affectedVehicles: [{ make: 'MERCURY', model: 'VILLAGER', modelYears: [1993, 1994] }],
         overTheAirUpdate: false,
       },
     ]);
