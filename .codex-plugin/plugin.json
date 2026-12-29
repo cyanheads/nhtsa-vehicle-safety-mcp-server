@@ -1,7 +1,7 @@
 {
   "name": "nhtsa-vehicle-safety-mcp-server",
   "version": "0.13.0",
-  "description": "Decode VINs and search recalls, bulletins, complaints, crash ratings and investigations via MCP. STDIO or Streamable HTTP.",
+  "description": "Decode VINs and search recalls, bulletins, complaints, crash reports, NCAP ratings and investigations via MCP. STDIO or Streamable HTTP.",
   "author": {
     "name": "cyanheads",
     "email": "casey@caseyjhand.com",
@@ -14,8 +14,8 @@
   "mcpServers": "./.codex-plugin/mcp.json",
   "interface": {
     "displayName": "nhtsa-vehicle-safety-mcp-server",
-    "shortDescription": "NHTSA recalls, bulletins, complaints, crash ratings, investigations and VIN decoding.",
-    "longDescription": "Use NHTSA data to decode VINs, find recalls and manufacturer service bulletins, search owner complaints, retrieve NCAP crash test ratings and trace defect investigations.",
+    "shortDescription": "NHTSA recalls, bulletins, complaints, crash reports, ratings, investigations and VIN decoding.",
+    "longDescription": "Decode VINs, find recalls and manufacturer bulletins, search owner complaints and automated-driving or driver-assistance crash reports, check NCAP ratings and trace NHTSA defect investigations.",
     "developerName": "cyanheads",
     "category": "data",
     "capabilities": ["Read"],

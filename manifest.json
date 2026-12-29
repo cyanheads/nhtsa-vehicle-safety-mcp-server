@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "nhtsa-vehicle-safety-mcp-server",
   "version": "0.13.0",
-  "description": "Decode VINs and search recalls, bulletins, complaints, crash ratings and investigations via MCP. STDIO or Streamable HTTP.",
+  "description": "Decode VINs and search recalls, bulletins, complaints, crash reports, NCAP ratings and investigations via MCP. STDIO or Streamable HTTP.",
   "author": {
     "name": "cyanheads"
   },
@@ -45,7 +45,7 @@
     },
     "NHTSA_CLAMP_LIMITS": {
       "title": "Clamp over-cap requests",
-      "description": "Clamp an over-cap page size (limit) or VIN batch to its cap and disclose it with a notice. Set false to reject it instead.",
+      "description": "Clamp limit, documentLimit and VIN batches to their caps with a notice. Set false to reject oversized requests instead.",
       "type": "string",
       "default": "true",
       "required": false

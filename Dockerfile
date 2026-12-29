@@ -184,7 +184,7 @@ ARG APP_VERSION
 ARG BUILD_DATE
 ARG VCS_REF
 LABEL org.opencontainers.image.title="nhtsa-vehicle-safety-mcp-server"
-LABEL org.opencontainers.image.description="Decode VINs and search recalls, bulletins, complaints, crash ratings and investigations via MCP. STDIO or Streamable HTTP."
+LABEL org.opencontainers.image.description="Decode VINs and search recalls, bulletins, complaints, crash reports, NCAP ratings and investigations via MCP. STDIO or Streamable HTTP."
 LABEL org.opencontainers.image.licenses="Apache-2.0"
 LABEL org.opencontainers.image.source="https://github.com/cyanheads/nhtsa-vehicle-safety-mcp-server"
 LABEL org.opencontainers.image.url="https://github.com/cyanheads/nhtsa-vehicle-safety-mcp-server"

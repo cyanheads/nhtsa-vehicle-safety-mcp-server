@@ -15,11 +15,14 @@ import { decodeVin } from '@/mcp-server/tools/definitions/decode-vin.tool.js';
 import { getSafetyRatings } from '@/mcp-server/tools/definitions/get-safety-ratings.tool.js';
 import { getVehicleSafety } from '@/mcp-server/tools/definitions/get-vehicle-safety.tool.js';
 import { lookupVehicles } from '@/mcp-server/tools/definitions/lookup-vehicles.tool.js';
+import { searchBulletins } from '@/mcp-server/tools/definitions/search-bulletins.tool.js';
 import { searchComplaints } from '@/mcp-server/tools/definitions/search-complaints.tool.js';
+import { searchCrashReports } from '@/mcp-server/tools/definitions/search-crash-reports.tool.js';
 import { searchInvestigations } from '@/mcp-server/tools/definitions/search-investigations.tool.js';
 import { searchRecalls } from '@/mcp-server/tools/definitions/search-recalls.tool.js';
 import { initNhtsaService } from '@/services/nhtsa/nhtsa-service.js';
 import { readerText } from './helpers/content.js';
+import { investigationList } from './helpers/investigation-list.js';
 
 /**
  * The argument cases reject before any upstream call and the upstream cases stub `fetch`, so the
@@ -247,7 +250,9 @@ describe('notices in content[]', () => {
     ['nhtsa_get_safety_ratings', getSafetyRatings],
     ['nhtsa_get_vehicle_safety', getVehicleSafety],
     ['nhtsa_lookup_vehicles', lookupVehicles],
+    ['nhtsa_search_bulletins', searchBulletins],
     ['nhtsa_search_complaints', searchComplaints],
+    ['nhtsa_search_crash_reports', searchCrashReports],
     ['nhtsa_search_investigations', searchInvestigations],
     ['nhtsa_search_recalls', searchRecalls],
   ] as const)('%s renders its notice so a reader sees it as written', (_name, definition) => {
@@ -289,7 +294,9 @@ describe('upstream HTML error pages', () => {
         async () =>
           new Response(HTML_ERROR_PAGE, { ...init, headers: { 'Content-Type': 'text/html' } }),
       );
-      vi.stubGlobal('fetch', fetch);
+      vi.stubGlobal('fetch', async (url: string) =>
+        new URL(url).pathname === '/investigations' ? investigationList() : fetch(),
+      );
 
       const result = await runToolContract(definition as typeof searchRecalls, args as never);
 

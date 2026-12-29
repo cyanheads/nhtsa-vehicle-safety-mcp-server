@@ -12,6 +12,7 @@ import { getVehicleSafety } from '@/mcp-server/tools/definitions/get-vehicle-saf
 import { lookupVehicles } from '@/mcp-server/tools/definitions/lookup-vehicles.tool.js';
 import { searchBulletins } from '@/mcp-server/tools/definitions/search-bulletins.tool.js';
 import { searchComplaints } from '@/mcp-server/tools/definitions/search-complaints.tool.js';
+import { searchCrashReports } from '@/mcp-server/tools/definitions/search-crash-reports.tool.js';
 import { searchInvestigations } from '@/mcp-server/tools/definitions/search-investigations.tool.js';
 import { searchRecalls } from '@/mcp-server/tools/definitions/search-recalls.tool.js';
 import { initNhtsaService } from '@/services/nhtsa/nhtsa-service.js';
@@ -38,14 +39,15 @@ export const app = await createApp({
     searchInvestigations,
     lookupVehicles,
     searchBulletins,
+    searchCrashReports,
   ],
   resources: [],
   prompts: [],
   skills: 'skills',
-  instructions: `Use the nhtsa_* tools for U.S. vehicle safety data: recalls, complaints, NCAP crash ratings, defect investigations, VIN decoding, and manufacturer communications. Use nhtsa_search_bulletins for service bulletins and warranty extensions. Its live list can miss records. nhtsa_get_vehicle_safety is the default for general 'is this car safe?' questions. NHTSA's datasets can file one vehicle under different model names (Silverado vs SILVERADO 1500): when a search comes back empty, list the names with nhtsa_lookup_vehicles operation="dataset_models" for the make and model year, then search under each. When reading content[], ignore Markdown escapes before punctuation. structuredContent carries the original strings. The nhtsa-vehicle-safety-guide skill (skill://nhtsa-vehicle-safety-guide/SKILL.md) carries the gates for merging results across model names, make versus manufacturer, model year versus received date, campaign number forms, and what an empty or Not Rated result proves.`,
+  instructions: `Use the nhtsa_* tools for U.S. vehicle safety data: recalls, complaints, NCAP crash ratings, defect investigations, VIN decoding, and manufacturer communications. Use nhtsa_search_crash_reports for driver-assistance and automated-driving incident reports, including report IDs cited in investigations. Report counts lack exposure data and cannot establish crash rates. Use nhtsa_search_bulletins for service bulletins and warranty extensions. Its live list can miss records. nhtsa_get_vehicle_safety is the default for general 'is this car safe?' questions. NHTSA's datasets can file one vehicle under different model names (Silverado vs SILVERADO 1500): when a search comes back empty, list the names with nhtsa_lookup_vehicles operation="dataset_models" for the make and model year, then search under each. When reading content[], ignore Markdown escapes before punctuation. structuredContent carries the original strings. The nhtsa-vehicle-safety-guide skill (skill://nhtsa-vehicle-safety-guide/SKILL.md) carries the gates for merging results across model names, make versus manufacturer, model year versus received date, campaign number forms, and what an empty or Not Rated result proves.`,
   landing: {
     tagline:
-      'NHTSA recalls, complaints, crash ratings, investigations, VIN decoding and service bulletins.',
+      'NHTSA recalls, complaints, crash reports and ratings, investigations, VIN decoding and service bulletins.',
     repoRoot: 'https://github.com/cyanheads/nhtsa-vehicle-safety-mcp-server',
     requireAuth: false,
   },

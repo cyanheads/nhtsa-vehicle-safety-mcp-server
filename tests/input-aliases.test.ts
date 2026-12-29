@@ -13,10 +13,13 @@ import { getVehicleSafety } from '@/mcp-server/tools/definitions/get-vehicle-saf
 import { lookupVehicles } from '@/mcp-server/tools/definitions/lookup-vehicles.tool.js';
 import { searchBulletins } from '@/mcp-server/tools/definitions/search-bulletins.tool.js';
 import { searchComplaints } from '@/mcp-server/tools/definitions/search-complaints.tool.js';
+import { searchCrashReports } from '@/mcp-server/tools/definitions/search-crash-reports.tool.js';
 import { searchInvestigations } from '@/mcp-server/tools/definitions/search-investigations.tool.js';
 import { searchRecalls } from '@/mcp-server/tools/definitions/search-recalls.tool.js';
 import { initNhtsaService } from '@/services/nhtsa/nhtsa-service.js';
 import { readerText } from './helpers/content.js';
+import { crashCsv } from './helpers/crash-csv.js';
+import { investigationList } from './helpers/investigation-list.js';
 
 // Aliases are wire inputs, absent from the canonical schema type.
 const callWithAliases = runToolContract<AnyToolDefinition>;
@@ -37,6 +40,7 @@ const cases = [
     expected: { effectiveQuery: 'models make=Honda year=2003' },
   },
   { tool: searchComplaints, args: model, expected: vehicleQuery },
+  { tool: searchCrashReports, args: model, expected: { reportCount: 1 } },
   { tool: searchBulletins, args: model, expected: { totalCount: 0 } },
   {
     tool: searchInvestigations,
@@ -48,7 +52,9 @@ const cases = [
 
 const upstream = vi.fn(async (url: string) => {
   const { pathname } = new URL(url);
+  if (pathname === '/investigations') return investigationList('RQ03001');
   if (pathname === '/vehicles/byYmmt') return Response.json({ results: [] });
+  if (pathname.endsWith('.csv')) return new Response(crashCsv());
   if (pathname.endsWith('/FLAT_INV.zip')) {
     const row = 'RQ03001\tHONDA\tACCORD\t2003\tENGINE\tHonda\t20031201\t\t\tTest\tSummary';
     return new Response(zipSync({ 'FLAT_INV.txt': new TextEncoder().encode(row) }));
