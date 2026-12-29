@@ -56,7 +56,7 @@ const limit = cap.applied;
 const offset = input.offset ?? 0;
 ```
 
-Follow [search-bulletins.tool.ts](src/mcp-server/tools/definitions/search-bulletins.tool.ts) for mode checks, local filtering before pagination, and `ctx.enrich` notices. Preserve a successful empty list. An unavailable document list stays absent with a notice, distinct from `documents: []`.
+Follow [search-bulletins.tool.ts](src/mcp-server/tools/definitions/search-bulletins.tool.ts) for mode checks, local filtering before pagination, and `ctx.enrich` notices. Preserve a successful empty list. An unavailable document list stays absent with a notice, distinct from `documents: []`. For campaign and investigation pages, check `documentTotal` and `documentCount` before interpreting an empty page.
 
 ### Session posture and shutdown
 
@@ -69,7 +69,7 @@ await createApp({
 
 `sessionMode` declares the HTTP session posture in `src/` instead of leaving it to a deployment's `MCP_SESSION_MODE`, which still wins whenever it carries a meaningful value (an empty string and an unsubstituted `${…}` placeholder read as unset and fall through to the option). This server declares `stateless`: it holds no per-session state, so the session store and the per-session `McpServer` allocation buy nothing, and the process scales horizontally. Add `require: 'stateful'` only if a tool starts asking the caller for input mid-handler via `ctx.requestInput` — startup then fails with a `ConfigurationError` rather than serving a mode in which a 2025-era client can never answer the prompt. Stdio is never refused.
 
-`teardown(core)` is the `setup()` counterpart — release a watcher, socket, or non-`unref()`'d timer there. It runs after the transport stops and before the logger closes, on every shutdown path, and a signal-triggered shutdown then exits the process explicitly (0, or 1 if a step never settles within the framework's 10 s ceiling). `initNhtsaService()` allocates none of those (the investigation and recall caches are `FlatFileCache` instance fields, loaded on demand), so this server declares no `teardown`.
+`teardown(core)` is the `setup()` counterpart — release a watcher, socket, or non-`unref()`'d timer there. It runs after the transport stops and before the logger closes, on every shutdown path, and a signal-triggered shutdown then exits the process explicitly (0, or 1 if a step never settles within the framework's 10 s ceiling). `initNhtsaService()` allocates none of those (the investigation, recall, completion and crash report caches are `FlatFileCache` instance fields, loaded on demand), so this server declares no `teardown`.
 
 `getServerConfig()` calls `parseEnvConfig` in `setup()` so a `ConfigurationError` names the environment variable in the startup banner. Use `z.stringbool()` for flags. `z.coerce.boolean()` would treat `"false"` as true.
 
@@ -146,20 +146,28 @@ src/
       flat-file.ts                      # Bulk-file loader: streaming ZIP parse, one-at-a-time load slot, TTL cache
       bulk-metadata.ts                  # Source modification times for recall and investigation archives
       bulletins.ts                      # Manufacturer communication summaries and detail
+      product-years.ts                  # Group covered products and their distinct years
+      record-id.ts                      # Investigation and campaign ID separators
       safety-documents.ts               # Safety issue responses and document lists
       complaint-cache.ts                # Shared, unfiltered complaint lists by vehicle
       complaint-summary.ts              # Report and component totals before pagination
+      crash-reports.ts                  # Latest incident reports across SGO filings
+      rating-details.ts                 # NCAP concerns, notes and features by variant
+      safety-rating-schema.ts           # NCAP output shared by profiles and ratings
+      make-lookup.ts                    # Alternate make spellings on empty lookups
       recall-index.ts                   # Recall flat-file index behind broad recall searches
       recall-completion.ts              # Latest submitted report per full campaign number
       recall-text.ts                    # Plain text for recall links and superscripts
       search-text.ts                    # Request spelling, local matching and quoted terms
       investigation-match.ts            # Vehicle-association matcher and type/status names shared by the investigation tools
+      investigation-status.ts           # Open list and closure dates
       date-range.ts                     # Shared date-range contract
       format.ts                         # Shared formatting helpers
       types.ts                          # API response types, normalized domain types
   mcp-server/
     tools/
-      request-cap.ts                    # limit and VIN-batch caps: clamp or reject, with notice
+      request-cap.ts                    # Row, document and VIN caps
+      document-page.ts                  # Document filters and paging per record
       definitions/
         [tool-name].tool.ts             # Tool definitions (nhtsa_ prefixed)
 skills/
