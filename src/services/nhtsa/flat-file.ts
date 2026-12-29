@@ -1,6 +1,6 @@
 /**
- * @fileoverview Loader for NHTSA's bulk flat files: ZIP archives of TAB-delimited text on the
- * ODI bulk file server. Streams the download through inflate and splits lines and fields at the
+ * @fileoverview Shared cache and load slot for NHTSA's CSV files and ZIP archives. The ZIP
+ * reader streams the download through inflate and splits lines and fields at the
  * byte level, so no file is ever held as one string and every field a consumer keeps is decoded
  * into a string of its own. Loads take turns through one process-wide slot, and each value built
  * from the files sits behind a shared, deadline-bounded load with a TTL cache.
@@ -10,6 +10,9 @@
 import { McpError, serviceUnavailable, timeout } from '@cyanheads/mcp-ts-core/errors';
 import { fetchWithTimeout, requestContextService } from '@cyanheads/mcp-ts-core/utils';
 import { Unzip, UnzipInflate } from 'fflate';
+
+/** Recheck published bulk data one day after a successful load. */
+export const FLAT_FILE_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 
 const TAB = 0x09;
 const LF = 0x0a;
@@ -59,14 +62,21 @@ export interface FlatFileCacheOptions<T> {
   /** Names the data in the timeout error: `Loading <label> did not finish within <N> s.` */
   label: string;
   /**
-   * Builds the value from one or more flat files, each read through `read`. Every `read`
-   * waits its turn for the process-wide load slot under this load's deadline.
+   * Use read for TAB-delimited ZIPs or inSlot for other formats. Each file takes
+   * its own turn under the same deadline, including time spent waiting.
    */
-  load: (read: ReadFlatFile) => Promise<T>;
+  load: (
+    read: ReadFlatFile,
+    inSlot: (consume: (signal: AbortSignal) => Promise<void>) => Promise<void>,
+    deadline: AbortSignal,
+  ) => Promise<T>;
   /** One deadline for a whole load: every slot wait, download, and parse inside it. */
   timeoutMs: number;
-  /** How long a loaded value is fresh, counted from the moment its load finished. */
-  ttlMs: number;
+  /**
+   * How long a loaded value is fresh, counted from the moment its load finished. A function
+   * can recheck a value sooner when an optional part of its load failed.
+   */
+  ttlMs: number | ((value: T) => number);
 }
 
 /** The HTTP client normalizes both forms of Retry-After to whole seconds. */
@@ -91,7 +101,7 @@ function callerError(error: unknown): unknown {
  * remains readable during refresh and through the cooldown after a failure.
  */
 export class FlatFileCache<T> {
-  private cached: { fetchedAt: number; value: T } | undefined;
+  private cached: { expiresAt: number; fetchedAt: number; value: T } | undefined;
   private readonly options: FlatFileCacheOptions<T>;
   private pending: Promise<LoadResult<T>> | undefined;
   private failure: { error: unknown; retryAtMs: number } | undefined;
@@ -117,8 +127,7 @@ export class FlatFileCache<T> {
     signal?.throwIfAborted();
     const now = Date.now();
     const cached = this.cached;
-    if (cached && now - cached.fetchedAt < this.options.ttlMs)
-      return { kind: 'ready', value: cached.value };
+    if (cached && now < cached.expiresAt) return { kind: 'ready', value: cached.value };
     if (this.failure && now >= this.failure.retryAtMs) this.failure = undefined;
     if (cached) {
       if (!this.failure) this.pending ??= this.refresh();
@@ -178,7 +187,10 @@ export class FlatFileCache<T> {
   private async refresh(): Promise<LoadResult<T>> {
     try {
       const value = await this.startLoad();
-      this.cached = { fetchedAt: Date.now(), value };
+      const { ttlMs } = this.options;
+      const fetchedAt = Date.now();
+      const expiresAt = fetchedAt + (typeof ttlMs === 'function' ? ttlMs(value) : ttlMs);
+      this.cached = { expiresAt, fetchedAt, value };
       return { kind: 'ready', value };
     } catch (error) {
       this.failure = { error, retryAtMs: retryAtMs(error) };
@@ -197,7 +209,12 @@ export class FlatFileCache<T> {
       timeoutMs,
     );
     try {
-      return await load((url, onRow) => readFlatFile(url, onRow, deadline.signal, timeoutMs));
+      return await load(
+        (url, onRow) =>
+          loadSlot.run(deadline.signal, (signal) => streamRows(url, onRow, signal, timeoutMs)),
+        (consume) => loadSlot.run(deadline.signal, consume),
+        deadline.signal,
+      );
     } catch (error) {
       if (!deadline.signal.aborted) throw error;
       throw timeout(`Loading ${label} did not finish within ${timeoutMs / 1000} s.`, undefined, {
@@ -219,7 +236,16 @@ class LoadSlot {
   private held = false;
   private readonly waiters = new Set<() => void>();
 
-  async acquire(signal: AbortSignal): Promise<void> {
+  async run<T>(signal: AbortSignal, consume: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    await this.acquire(signal);
+    try {
+      return await consume(signal);
+    } finally {
+      this.release();
+    }
+  }
+
+  private async acquire(signal: AbortSignal): Promise<void> {
     signal.throwIfAborted();
     if (!this.held) {
       this.held = true;
@@ -240,7 +266,7 @@ class LoadSlot {
   }
 
   /** Hand the slot to the longest waiter, or free it. */
-  release(): void {
+  private release(): void {
     const [next] = this.waiters;
     if (next === undefined) {
       this.held = false;
@@ -252,21 +278,6 @@ class LoadSlot {
 }
 
 const loadSlot = new LoadSlot();
-
-/** Hold the load slot while streaming every row of the ZIP at `url`; `signal` bounds the wait. */
-async function readFlatFile(
-  url: string,
-  onRow: (row: FlatFileRow) => void,
-  signal: AbortSignal,
-  timeoutMs: number,
-): Promise<string | undefined> {
-  await loadSlot.acquire(signal);
-  try {
-    return await streamRows(url, onRow, signal, timeoutMs);
-  } finally {
-    loadSlot.release();
-  }
-}
 
 /**
  * Download the ZIP at `url` and pass every non-empty line of each entry to `onRow` as the

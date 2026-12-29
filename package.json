@@ -1,7 +1,7 @@
 {
   "name": "@cyanheads/nhtsa-vehicle-safety-mcp-server",
   "version": "0.13.0",
-  "description": "Decode VINs and search recalls, bulletins, complaints, crash ratings and investigations via MCP. STDIO or Streamable HTTP.",
+  "description": "Decode VINs and search recalls, bulletins, complaints, crash reports, NCAP ratings and investigations via MCP. STDIO or Streamable HTTP.",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -89,6 +89,7 @@
   },
   "dependencies": {
     "@cyanheads/mcp-ts-core": "^0.13.29",
+    "csv-parse": "^7.0.3",
     "fflate": "^0.8.4",
     "pino-pretty": "^13.2.0",
     "zod": "^4.6.7"
