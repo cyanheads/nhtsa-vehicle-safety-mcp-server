@@ -8,9 +8,8 @@
  */
 
 import { readFileSync } from 'node:fs';
-// Load the framework after the hoisted environment, leaving server startup to the suite.
-import '@cyanheads/mcp-ts-core';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
+import { app } from '@/index.js';
 
 /** Clear of the server's 3010 default and the session-mode test's port. Repeated below. */
 const ORIGIN = 'http://127.0.0.1:39218';
@@ -29,16 +28,7 @@ vi.hoisted(() => {
   process.env.MCP_FORCE_CONSOLE_LOGGING = 'true';
 });
 
-let shutdown: () => Promise<void>;
-
-beforeAll(async () => {
-  const entry = await import('@/index.js');
-  shutdown = () => entry.app.shutdown('test');
-});
-
-afterAll(async () => {
-  await shutdown?.();
-});
+afterAll(() => app.shutdown('test'));
 
 /** One JSON-RPC request; Hono answers as JSON or as SSE frames depending on Accept. */
 async function rpc(method: string, params: Record<string, unknown>) {

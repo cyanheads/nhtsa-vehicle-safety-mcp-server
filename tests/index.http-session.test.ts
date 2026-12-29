@@ -7,9 +7,8 @@
  * @module tests/index.http-session
  */
 
-// Load the framework after the hoisted environment, leaving server startup to the suite.
-import '@cyanheads/mcp-ts-core';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
+import { app } from '@/index.js';
 
 /**
  * Clear of the server's own 3010 default. Repeated as a literal in the hoisted block
@@ -33,16 +32,7 @@ vi.hoisted(() => {
   process.env.MCP_FORCE_CONSOLE_LOGGING = 'true';
 });
 
-let shutdown: () => Promise<void>;
-
-beforeAll(async () => {
-  const entry = await import('@/index.js');
-  shutdown = () => entry.app.shutdown('test');
-});
-
-afterAll(async () => {
-  await shutdown?.();
-});
+afterAll(() => app.shutdown('test'));
 
 /** A 2025-era `initialize` — the revision whose sessionful arm would return a session id. */
 async function legacyInitialize(): Promise<Response> {
