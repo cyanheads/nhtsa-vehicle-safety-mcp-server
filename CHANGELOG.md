@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.14.1](changelog/0.14.x/0.14.1.md) — 2026-12-29
+
+Fix bulk ZIP, high-volume bulletin, deadline and JSON validation reliability; label split pre-2011 rollover drivetrains; and disclose crash-report unknown-value exclusions.
+
 ## [0.14.0](changelog/0.14.x/0.14.0.md) — 2026-12-29 · ⚠️ Breaking
 
 Search automated-driving and driver-assistance crash reports, and get fuller vehicle records: NCAP safety concerns, bulletins from every variant, listed-open investigations, recall text search and incident-date complaint filters.
