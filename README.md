@@ -103,7 +103,7 @@ All nine tools accept `year` for `modelYear`. `nhtsa_decode_vin` also accepts `v
 - Search [NHTSA Standing General Order reports](https://www.nhtsa.gov/laws-regulations/standing-general-order-crash-reporting) by `system`, `severity`, vehicle, `reportingEntity`, `state`, `dateRange` and narrative `query`. Bounds select whole incident months. Undated reports fall outside an active range
 - `system` is what the filing reports as engaged at any time from 30 seconds before the crash through its end. Filings that name a system but verify it was not engaged count as `other`. Each row keeps the system and engagement status as filed
 - `reportId` accepts a versioned citation such as `13781-8739-1` and returns the latest revision. ID lookups include available narratives. For other searches use `includeNarrative: true`. Check `redactedFields` before interpreting a missing value
-- `reportCount` and `severityCounts` cover reports across all pages. `incidentCount` counts distinct known incident IDs. `reportsWithoutIncidentId` counts unlinked reports. Several reports can describe one crash. The filings can be incomplete or unverified and lack the mileage or fleet sizes needed to calculate crash rates. A `notice` counts reports of unknown severity, which make the other severity counts minimums
+- `reportCount` and `severityCounts` cover reports across all pages. `incidentCount` counts distinct known incident IDs. `reportsWithoutIncidentId` counts unlinked reports. Several reports can describe one crash. The filings can be incomplete or unverified and lack the mileage or fleet sizes needed to calculate crash rates. A `notice` counts unknown-severity reports in unfiltered results (making other severity counts minimums, omitted for `severity: "unknown"`) as well as reports excluded for unknown severity, no published narrative under `query` (partially redacted narratives with public text stay searched) or unknown incident month under `dateRange`, reporting the unique excluded count when multiple exclusion counts overlap
 
 ---
 
@@ -112,7 +112,7 @@ All nine tools accept `year` for `modelYear`. `nhtsa_decode_vin` also accepts `v
 - Supply make + model + modelYear or a prior `vehicleId`, never both. Keep the full NCAP model spelling, including slashes and internal spaces (`MX-5/ MIATA`), in both ratings and vehicle profiles
 - Frontal crash, side crash (barrier + pole), and rollover ratings, plus ESC/forward-collision/lane-departure ADAS availability
 - Check `safetyConcerns` and `testNotes` alongside the stars. `recommendedFeatures` can include availability and NHTSA evaluations. A missing evaluation leaves the result unknown
-- When both drivetrains were tested, `rollover.rating` is the 4x4 score and `rollover.twoWheelDrive` holds the 4x2 result. With only one score, read `rollover.rating`. Zero probability placeholders are omitted
+- On split pre-2011 records, `rollover.drivetrain` (`"4x2"` or `"4x4"`) names which drivetrain `rollover.rating`, `probability` and `dynamicTipResult` apply to (omitted when unsplit, unrated or unchecked). When both drivetrains were tested, `rollover.rating` is the 4x4 score (`drivetrain: "4x4"`) and `rollover.twoWheelDrive` holds the 4x2 result. Zero probability placeholders are omitted
 - Per-record complaint, recall, and investigation counts are variant-scoped — not vehicle-level totals
 - NCAP coverage starts at 1990, most complete for 2011+ model years
 

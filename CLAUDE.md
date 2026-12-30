@@ -143,7 +143,7 @@ src/
   services/
     nhtsa/
       nhtsa-service.ts                  # NHTSA API client (init/accessor pattern)
-      flat-file.ts                      # Bulk-file loader: streaming ZIP parse, one-at-a-time load slot, TTL cache
+      flat-file.ts                      # Bulk-file loader: buffered download, streaming ZIP inflate, one-at-a-time load slot, TTL cache
       bulk-metadata.ts                  # Source modification times for recall and investigation archives
       bulletins.ts                      # Manufacturer communication summaries and detail
       product-years.ts                  # Group covered products and their distinct years

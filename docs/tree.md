@@ -1,6 +1,6 @@
 # nhtsa-vehicle-safety-mcp-server - Directory Structure
 
-Generated on: 2026-12-29 17:52:05
+Generated on: 2026-12-30 00:34:27
 
 ```text
 nhtsa-vehicle-safety-mcp-server/
@@ -200,6 +200,7 @@ nhtsa-vehicle-safety-mcp-server/
 │   ├── helpers/
 │   │   ├── content.ts
 │   │   ├── crash-csv.ts
+│   │   ├── fake-deadlines.ts
 │   │   ├── hostile.ts
 │   │   └── investigation-list.ts
 │   ├── mcp-server/
