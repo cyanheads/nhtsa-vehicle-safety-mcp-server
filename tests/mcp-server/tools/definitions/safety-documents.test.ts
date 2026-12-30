@@ -26,10 +26,31 @@ const docs = [
 ];
 let detail: unknown;
 const row = 'PE22011\tHONDA\tCR-V\t2018\tENGINE\tHonda\t20221201\t\t\tTest\tSummary';
+const recallRow = (campaignNumber: string, receivedDate: string) => {
+  const fields = Array.from({ length: 29 }, () => '');
+  fields[1] = campaignNumber;
+  fields[2] = 'FORD';
+  fields[3] = 'F-150';
+  fields[4] = '2020';
+  fields[6] = 'ENGINE';
+  fields[7] = 'Ford Motor Company';
+  fields[15] = receivedDate;
+  return fields.join('\t');
+};
 const upstream = vi.fn(async (url: string) => {
   if (new URL(url).pathname === '/investigations') return investigationList(nhtsaId);
   if (url.endsWith('FLAT_INV.zip')) {
     return new Response(zipSync({ 'FLAT_INV.txt': new TextEncoder().encode(row) }));
+  }
+  if (url.endsWith('FLAT_RCL_POST_2010.zip')) {
+    return new Response(
+      zipSync({ 'FLAT_RCL.txt': new TextEncoder().encode(recallRow('24V744000', '20241004')) }),
+    );
+  }
+  if (url.endsWith('FLAT_RCL_PRE_2010.zip')) {
+    return new Response(
+      zipSync({ 'FLAT_RCL.txt': new TextEncoder().encode(recallRow('00V419001', '20001215')) }),
+    );
   }
   if (url.includes('/safetyIssues/'))
     return detail instanceof Response ? detail : Response.json(detail);
@@ -267,6 +288,130 @@ it('discloses inactive inputs and never requests documents for them', async () =
     expect(readerText(r.content)).toContain('includeDocuments');
   }
   expect(upstream.mock.calls.some(([u]) => u.includes('safetyIssues'))).toBe(false);
+});
+
+it.each([
+  { documentQuery: 'resume' },
+  { documentQuery: '""' },
+  { documentOffset: 1 },
+  { documentLimit: 50 },
+] as const)(
+  'discloses each active document input %j individually without includeDocuments: true',
+  async (docArgs) => {
+    for (const includeDocuments of [undefined, false] as const) {
+      const flag = includeDocuments === undefined ? {} : { includeDocuments };
+      for (const r of [
+        await runToolContract(searchRecalls, { campaignNumber: '00V419', ...flag, ...docArgs }),
+        await runToolContract(searchRecalls, {
+          make: 'Honda',
+          model: 'CR-V',
+          modelYear: 2019,
+          ...flag,
+          ...docArgs,
+        }),
+        await runToolContract(searchRecalls, { make: 'Ford', ...flag, ...docArgs }),
+        await runToolContract(searchInvestigations, { nhtsaId, ...flag, ...docArgs }),
+        await runToolContract(searchInvestigations, { make: 'Honda', ...flag, ...docArgs }),
+      ]) {
+        expect(r.structuredContent).toMatchObject({
+          notice: expect.stringContaining(
+            'documentQuery, documentOffset and documentLimit have no effect without includeDocuments: true.',
+          ),
+        });
+        expect(readerText(r.content)).toContain(
+          'documentQuery, documentOffset and documentLimit have no effect without includeDocuments: true.',
+        );
+      }
+    }
+    expect(upstream.mock.calls.some(([u]) => u.includes('safetyIssues'))).toBe(false);
+  },
+);
+
+it.each([
+  { documentQuery: '' },
+  { documentQuery: '   ' },
+  { documentQuery: '\u00a0' },
+  { documentOffset: 0 },
+  { documentQuery: ' \t\u00a0 ', documentOffset: 0 },
+] as const)(
+  'stays silent for blank documentQuery or zero documentOffset %j when documents are off across all modes',
+  async (docArgs) => {
+    for (const includeDocuments of [undefined, false] as const) {
+      const flag = includeDocuments === undefined ? {} : { includeDocuments };
+      for (const r of [
+        await runToolContract(searchRecalls, { campaignNumber: '00V419', ...flag, ...docArgs }),
+        await runToolContract(searchRecalls, {
+          make: 'Honda',
+          model: 'CR-V',
+          modelYear: 2019,
+          ...flag,
+          ...docArgs,
+        }),
+        await runToolContract(searchRecalls, { make: 'Ford', ...flag, ...docArgs }),
+        await runToolContract(searchInvestigations, { nhtsaId, ...flag, ...docArgs }),
+        await runToolContract(searchInvestigations, { make: 'Honda', ...flag, ...docArgs }),
+      ]) {
+        const notice = (r.structuredContent as { notice?: string }).notice;
+        if (notice !== undefined) expect(notice).not.toContain('no effect');
+        expect(readerText(r.content)).not.toContain('no effect');
+      }
+    }
+    expect(upstream.mock.calls.some(([u]) => u.includes('safetyIssues'))).toBe(false);
+  },
+);
+
+it('keeps includeDocuments: true behavior unchanged for blank query, zero offset and non-ID modes', async () => {
+  detail = {
+    results: [
+      {
+        recalls: [
+          { nhtsaCampaignNumber: '00V419001', associatedDocuments: docs },
+          { nhtsaCampaignNumber: '00V419002', associatedDocuments: [] },
+        ],
+        investigations: [{ nhtsaActionNumber: nhtsaId, associatedDocuments: docs }],
+      },
+    ],
+  };
+  const recallId = await runToolContract(searchRecalls, {
+    campaignNumber: '00V419',
+    includeDocuments: true,
+    documentQuery: '  ',
+    documentOffset: 0,
+  });
+  expect(recallId.structuredContent).toMatchObject({
+    recalls: [
+      { campaignNumber: '00V419001', documentTotal: 3, documentCount: 3 },
+      { campaignNumber: '00V419002', documentTotal: 0, documentCount: 0 },
+    ],
+  });
+  expect(readerText(recallId.content)).not.toContain('no effect');
+
+  const invId = await runToolContract(searchInvestigations, {
+    nhtsaId,
+    includeDocuments: true,
+    documentQuery: '',
+    documentOffset: 0,
+  });
+  expect(invId.structuredContent).toMatchObject({
+    investigations: [{ nhtsaId, documentTotal: 3, documentCount: 3 }],
+  });
+  expect(readerText(invId.content)).not.toContain('no effect');
+
+  const broad = await runToolContract(searchRecalls, {
+    make: 'Ford',
+    includeDocuments: true,
+    documentQuery: 'resume',
+    documentOffset: 1,
+    documentLimit: 50,
+  });
+  expect(broad.structuredContent).toMatchObject({
+    notice: expect.stringContaining('Use includeDocuments with campaignNumber to list documents.'),
+  });
+  expect((broad.structuredContent as { notice?: string }).notice).not.toContain('no effect');
+  expect(readerText(broad.content)).toContain(
+    'Use includeDocuments with campaignNumber to list documents.',
+  );
+  expect(readerText(broad.content)).not.toContain('no effect');
 });
 
 it.each([

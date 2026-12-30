@@ -53,7 +53,7 @@ export function documentOptions(
 ) {
   const { documentQuery, documentLimit, documentOffset } = input;
   if (!input.includeDocuments) {
-    if (documentQuery !== undefined || documentLimit !== undefined || documentOffset !== undefined)
+    if (documentQuery?.trim() || documentLimit !== undefined || (documentOffset ?? 0) > 0)
       notices.push(
         'documentQuery, documentOffset and documentLimit have no effect without includeDocuments: true.',
       );
