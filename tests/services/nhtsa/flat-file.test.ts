@@ -174,6 +174,67 @@ describe('FlatFileCache rows', () => {
       ['B1', 'z'],
     ]);
   });
+
+  it('returns an ISO timestamp only for a valid HTTP Last-Modified header', async () => {
+    const readModified = (header?: string) => {
+      serve(
+        () =>
+          new Response(zipOf('ok\t1\n'), header ? { headers: { 'Last-Modified': header } } : {}),
+      );
+      return new FlatFileCache<string | undefined>({
+        label: 'test data',
+        timeoutMs: 120_000,
+        ttlMs: 60_000,
+        load: (read) => read(FLAT_URL, () => {}),
+      }).get();
+    };
+
+    expect(await readModified('Tue, 29 Dec 2026 12:34:56 GMT')).toBe('2026-12-29T12:34:56.000Z');
+    expect(await readModified('Wed, 29 Dec 2026 12:34:56 GMT')).toBeUndefined();
+    expect(await readModified('not-a-date')).toBeUndefined();
+    expect(await readModified()).toBeUndefined();
+  });
+
+  it('drains the entire compressed download before invoking onRow', async () => {
+    const bytes = zipOf('row\t1\n'.repeat(200), 0);
+    let downloadFinished = false;
+    let offset = 0;
+    serve(
+      () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            pull(controller) {
+              if (offset >= bytes.length) {
+                downloadFinished = true;
+                controller.close();
+                return;
+              }
+              controller.enqueue(bytes.slice(offset, offset + 128));
+              offset += 128;
+            },
+          }),
+        ),
+    );
+
+    let rowsBeforeFinish = 0;
+    let totalRows = 0;
+    const cache = new FlatFileCache<number>({
+      label: 'test data',
+      timeoutMs: 120_000,
+      ttlMs: 60_000,
+      load: async (read) => {
+        await read(FLAT_URL, () => {
+          if (!downloadFinished) rowsBeforeFinish++;
+          totalRows++;
+        });
+        return totalRows;
+      },
+    });
+
+    expect(await cache.get()).toBe(200);
+    expect(downloadFinished).toBe(true);
+    expect(rowsBeforeFinish).toBe(0);
+  });
 });
 
 describe('FlatFileCache failures', () => {
@@ -291,13 +352,32 @@ describe('FlatFileCache failures', () => {
     },
   );
 
-  it('rethrows a row handler error unchanged and stops the download', async () => {
-    const cancelled = vi.fn();
-    serve(() => streamed(zipOf('row\t1\n'.repeat(5000), 0), 512, cancelled));
+  it('rethrows a row handler error unchanged and stops inflating remaining rows', async () => {
+    const bytes = zipOf('row\t1\n'.repeat(5000), 0);
+    let downloadFinished = false;
+    let offset = 0;
+    serve(
+      () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            pull(controller) {
+              if (offset >= bytes.length) {
+                downloadFinished = true;
+                controller.close();
+                return;
+              }
+              controller.enqueue(bytes.slice(offset, offset + 512));
+              offset += 512;
+            },
+          }),
+        ),
+    );
     const failure = new Error('row handler failed');
+    let calls = 0;
     const cache = rowsCache({
       load: async (read) => {
         await read(FLAT_URL, () => {
+          calls++;
           throw failure;
         });
         return [];
@@ -305,7 +385,224 @@ describe('FlatFileCache failures', () => {
     });
 
     await expect(cache.get()).rejects.toBe(failure);
-    expect(cancelled).toHaveBeenCalledTimes(1);
+    expect(downloadFinished).toBe(true);
+    expect(calls).toBe(1);
+  });
+
+  it('aborts a stalled download on deadline without invoking onRow', async () => {
+    vi.useFakeTimers();
+    try {
+      const bytes = zipOf('row\t1\n'.repeat(200), 0);
+      let sentFirst = false;
+      mockFetch.mockImplementation((input: string, init: RequestInit) => {
+        if (new URL(input).hostname !== HOST) return Promise.reject(new Error('unmocked fetch'));
+        return Promise.resolve(
+          new Response(
+            new ReadableStream<Uint8Array>({
+              pull(controller) {
+                if (!sentFirst) {
+                  sentFirst = true;
+                  controller.enqueue(bytes.slice(0, 64));
+                  return;
+                }
+                // Simulate a stalled second chunk that honors the fetch abort signal.
+                return new Promise<void>((_resolve, reject) => {
+                  init.signal?.addEventListener('abort', () => reject(init.signal?.reason), {
+                    once: true,
+                  });
+                });
+              },
+            }),
+          ),
+        );
+      });
+      const onRow = vi.fn();
+      const cache = new FlatFileCache<void>({
+        label: 'test data',
+        timeoutMs: 1_000,
+        ttlMs: 60_000,
+        load: async (read) => {
+          await read(FLAT_URL, onRow);
+        },
+      });
+
+      const result = cache.get().catch((e: unknown) => e);
+      await vi.advanceTimersByTimeAsync(1_000);
+
+      expect(await result).toMatchObject({
+        code: JsonRpcErrorCode.Timeout,
+        message: 'Loading test data did not finish within 1 s.',
+      });
+      expect(onRow).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('cancels the reader when the deadline expires between download chunks', async () => {
+    vi.useFakeTimers();
+    try {
+      const bytes = zipOf('row\t1\n'.repeat(200), 0);
+      const cancelled = vi.fn();
+      let chunkIndex = 0;
+      serve(
+        () =>
+          new Response(
+            new ReadableStream<Uint8Array>({
+              pull(controller) {
+                if (chunkIndex === 0) {
+                  chunkIndex++;
+                  controller.enqueue(bytes.slice(0, 64));
+                  // Expire the load deadline before the consumer checks the chunk.
+                  vi.advanceTimersByTime(1_000);
+                  return;
+                }
+                controller.enqueue(bytes.slice(64, 128));
+              },
+              cancel() {
+                cancelled();
+              },
+            }),
+          ),
+      );
+      const onRow = vi.fn();
+      const cache = new FlatFileCache<void>({
+        label: 'test data',
+        timeoutMs: 1_000,
+        ttlMs: 60_000,
+        load: async (read) => {
+          await read(FLAT_URL, onRow);
+        },
+      });
+
+      await expect(cache.get()).rejects.toMatchObject({
+        code: JsonRpcErrorCode.Timeout,
+        message: 'Loading test data did not finish within 1 s.',
+      });
+      expect(cancelled).toHaveBeenCalledTimes(1);
+      expect(onRow).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('aborts during inflate when the deadline expires mid-parse', async () => {
+    vi.useFakeTimers();
+    try {
+      serve(() => streamed(zipOf('row\t1\n'.repeat(200), 0), 64));
+      let rowsSeen = 0;
+      const cache = new FlatFileCache<void>({
+        label: 'test data',
+        timeoutMs: 1_000,
+        ttlMs: 60_000,
+        load: async (read) => {
+          await read(FLAT_URL, () => {
+            rowsSeen++;
+            if (rowsSeen === 3) vi.advanceTimersByTime(1_000);
+          });
+        },
+      });
+
+      await expect(cache.get()).rejects.toMatchObject({
+        code: JsonRpcErrorCode.Timeout,
+        message: 'Loading test data did not finish within 1 s.',
+      });
+      expect(rowsSeen).toBe(3);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('aborts a real-timer multi-chunk inflate on deadline and lets concurrent timers run', async () => {
+    vi.useRealTimers();
+    const spinMs = (ms: number): void => {
+      const until = performance.now() + ms;
+      while (performance.now() < until) {
+        // Busy wait to simulate CPU-bound row work during inflate.
+      }
+    };
+    const totalRows = 2_000;
+    const bytes = zipOf('row\t1\n'.repeat(totalRows), 0);
+    serve(() => streamed(bytes, Math.ceil(bytes.length / 12)));
+
+    let rowsSeen = 0;
+    let concurrentFired = false;
+    let concurrentTimer: ReturnType<typeof setTimeout> | undefined;
+    const cache = new FlatFileCache<void>({
+      label: 'test data',
+      timeoutMs: 80,
+      ttlMs: 60_000,
+      load: async (read) => {
+        await read(FLAT_URL, () => {
+          rowsSeen++;
+          if (rowsSeen === 1) {
+            concurrentTimer = setTimeout(() => {
+              concurrentFired = true;
+            }, 5);
+          }
+          if (rowsSeen % 200 === 1) spinMs(25);
+        });
+      },
+    });
+
+    try {
+      await expect(cache.get()).rejects.toMatchObject({
+        code: JsonRpcErrorCode.Timeout,
+        message: 'Loading test data did not finish within 0.08 s.',
+      });
+      expect(rowsSeen).toBeGreaterThan(0);
+      expect(rowsSeen).toBeLessThan(totalRows);
+      expect(concurrentFired).toBe(true);
+    } finally {
+      clearTimeout(concurrentTimer);
+    }
+  });
+
+  it('slices a single large compressed chunk so concurrent timers fire mid-inflate', async () => {
+    vi.useRealTimers();
+    const spinMs = (ms: number): void => {
+      const until = performance.now() + ms;
+      while (performance.now() < until) {
+        // Busy wait to exceed the yield interval within the first 64 KiB slice.
+      }
+    };
+    const totalRows = 3_200;
+    const bytes = zipOf(`${'row\t'}${'x'.repeat(60)}\n`.repeat(totalRows), 0);
+    expect(bytes.byteLength).toBeGreaterThan(64 * 1024 * 2);
+    serve(() => streamed(bytes, bytes.byteLength));
+
+    let rowsSeen = 0;
+    let timerFired = false;
+    let observedMidParse = false;
+    let concurrentTimer: ReturnType<typeof setTimeout> | undefined;
+    const cache = new FlatFileCache<number>({
+      label: 'test data',
+      timeoutMs: 120_000,
+      ttlMs: 60_000,
+      load: async (read) => {
+        await read(FLAT_URL, () => {
+          rowsSeen++;
+          if (timerFired) observedMidParse = true;
+          if (rowsSeen === 1) {
+            concurrentTimer = setTimeout(() => {
+              timerFired = true;
+            }, 5);
+            spinMs(20);
+          }
+        });
+        return rowsSeen;
+      },
+    });
+
+    try {
+      expect(await cache.get()).toBe(totalRows);
+      expect(observedMidParse).toBe(true);
+    } finally {
+      clearTimeout(concurrentTimer);
+    }
   });
 });
 

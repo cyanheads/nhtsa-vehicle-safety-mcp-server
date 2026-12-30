@@ -1,9 +1,10 @@
 /**
  * @fileoverview Shared cache and load slot for NHTSA's CSV files and ZIP archives. The ZIP
- * reader streams the download through inflate and splits lines and fields at the
- * byte level, so no file is ever held as one string and every field a consumer keeps is decoded
- * into a string of its own. Loads take turns through one process-wide slot, and each value built
- * from the files sits behind a shared, deadline-bounded load with a TTL cache.
+ * reader buffers the compressed download before streaming its chunks through inflate and splitting
+ * lines and fields at the byte level, so no archive is ever held decompressed as one string and
+ * every field a consumer keeps is decoded into a string of its own. Loads take turns through one
+ * process-wide slot, and each value built from the files sits behind a shared, deadline-bounded
+ * load with a TTL cache.
  * @module services/nhtsa/flat-file
  */
 
@@ -21,6 +22,10 @@ const SPACE = 0x20;
 
 /** Starting size of the buffer that assembles a line spanning chunks; it doubles as needed. */
 const INITIAL_CARRY_BYTES = 64 * 1024;
+/** Max compressed bytes pushed to `fflate` between abort checks and event-loop yields. */
+const INFLATE_SLICE_BYTES = 64 * 1024;
+/** Max synchronous inflate/parse burst before yielding to the macrotask queue. */
+const YIELD_INTERVAL_MS = 16;
 
 /**
  * Decodes one field at a time. A string decoded from its own bytes owns its storage, while a
@@ -280,10 +285,32 @@ class LoadSlot {
 const loadSlot = new LoadSlot();
 
 /**
- * Download the ZIP at `url` and pass every non-empty line of each entry to `onRow` as the
- * inflated bytes arrive. Rejects with `ServiceUnavailable` when the body does not unzip into
- * at least one complete entry, or when its entries hold no line; an error thrown by `onRow`
- * propagates unchanged and stops the download.
+ * Yield one turn on the macrotask queue so timers (including load deadlines) and concurrent
+ * requests can run; cleans up its timer immediately if `signal` aborts first.
+ */
+function yieldMacrotask(signal: AbortSignal): Promise<void> {
+  signal.throwIfAborted();
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, 0);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/**
+ * Download the ZIP at `url` in full before inflating, then stream the buffered archive chunks
+ * through inflate in bounded slices and pass every non-empty line of each entry to `onRow`.
+ * Draining the HTTP body first keeps slow row parsing from stalling Node's HTTP/2 download stream
+ * while keeping inflated text streamed chunk by chunk and yielding between bursts so timers and
+ * concurrent requests stay responsive. Rejects with `ServiceUnavailable` when the body does not
+ * unzip into at least one complete entry, or when its entries hold no line; an error thrown by
+ * `onRow` propagates unchanged and stops inflating remaining rows.
  */
 async function streamRows(
   url: string,
@@ -304,11 +331,32 @@ async function streamRows(
   );
   if (!res.body) throw unreadable(fileName);
 
+  /**
+   * Drain the compressed archive before inflating so Node's HTTP/2 stream never stalls behind
+   * synchronous row work; `LoadSlot` serializes loads, bounding this buffer to one archive
+   * (~14.5 MiB for the largest recall ZIP).
+   */
+  const chunks: Array<Uint8Array | undefined> = [];
+  const reader = res.body.getReader();
+  try {
+    for (;;) {
+      signal.throwIfAborted();
+      const { done, value } = await reader.read();
+      if (done) break;
+      signal.throwIfAborted();
+      chunks.push(value);
+    }
+  } catch (error) {
+    await reader.cancel().catch(() => undefined);
+    throw error;
+  }
+
   /** Set by the entry callbacks, which run inside `unzip.push` and must not throw through it. */
   let entryFailure: { error: unknown } | undefined;
   let completedEntries = 0;
   let rows = 0;
   const countRow = (row: FlatFileRow): void => {
+    signal.throwIfAborted();
     rows++;
     onRow(row);
   };
@@ -321,8 +369,10 @@ async function streamRows(
         return;
       }
       try {
+        signal.throwIfAborted();
         lines.push(chunk);
         if (final) {
+          signal.throwIfAborted();
           lines.end();
           completedEntries++;
         }
@@ -343,18 +393,30 @@ async function streamRows(
     if (entryFailure) throw entryFailure.error;
   };
 
-  const reader = res.body.getReader();
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    try {
+  let lastYield = performance.now();
+  const yieldIfDue = async (): Promise<void> => {
+    await yieldMacrotask(signal);
+    signal.throwIfAborted();
+    lastYield = performance.now();
+  };
+
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk = chunks[i];
+    // Drop the reference before inflating so consumed compressed chunks are GC-eligible.
+    chunks[i] = undefined;
+    if (!chunk || chunk.byteLength === 0) continue;
+    for (let offset = 0; offset < chunk.byteLength; offset += INFLATE_SLICE_BYTES) {
       signal.throwIfAborted();
-      push(value, false);
-    } catch (error) {
-      await reader.cancel();
-      throw error;
+      if (performance.now() - lastYield >= YIELD_INTERVAL_MS) await yieldIfDue();
+      const slice =
+        offset === 0 && chunk.byteLength <= INFLATE_SLICE_BYTES
+          ? chunk
+          : chunk.subarray(offset, offset + INFLATE_SLICE_BYTES);
+      push(slice, false);
     }
   }
+  signal.throwIfAborted();
+  if (performance.now() - lastYield >= YIELD_INTERVAL_MS) await yieldIfDue();
   push(new Uint8Array(0), true);
   if (completedEntries === 0) throw unreadable(fileName);
   /** An archive that unzips to nothing is a failed publish, not a dataset with no records. */
