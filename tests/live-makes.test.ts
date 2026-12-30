@@ -84,11 +84,17 @@ beforeEach(() => {
       return Response.json({ Results: alternate ? [{ VehicleId: 123 }] : [] });
     if (pathname.includes('/SafetyRatings/')) return Response.json({ Results: [{ Model: 'X-5' }] });
     if (pathname === '/vehicles/byYmmt') {
+      if (searchParams.get('data') === 'none')
+        return Response.json({
+          results: alternate ? [{ vehicleId: 123, manufacturerCommunicationsCount: 1 }] : [],
+        });
       if (searchParams.get('data') === 'manufacturercommunications')
         return Response.json({
           results: alternate
             ? [
                 {
+                  vehicleId: 123,
+                  manufacturerCommunicationsCount: 1,
                   safetyIssues: {
                     manufacturerCommunications: [{ nhtsaIdNumber: 12345, summary: 'Repair' }],
                   },
