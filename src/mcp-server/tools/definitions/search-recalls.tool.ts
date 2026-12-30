@@ -56,6 +56,9 @@ const PAGE = {
   maxLimit: 50,
 } as const satisfies PageLimit;
 
+/** Bounds one live recall lookup, retries and campaign enrichment included. */
+const CALL_TIMEOUT_MS = 45_000;
+
 const listFormat = new Intl.ListFormat('en', { type: 'conjunction' });
 
 /**
@@ -375,8 +378,10 @@ export const searchRecalls = tool('nhtsa_search_recalls', {
     const options = documentOptions(ctx, PAGE.tool, input, input.campaignNumber, notices);
     // Campaign number lookup; a 6-character number can cover several campaigns
     if (input.campaignNumber) {
-      const deadlineMs = Date.now() + 45_000;
-      const campaigns = await svc.getRecallCampaigns(input.campaignNumber, ctx.signal);
+      const deadline = AbortSignal.timeout(CALL_TIMEOUT_MS);
+      const deadlineMs = Date.now() + CALL_TIMEOUT_MS;
+      const signal = AbortSignal.any([ctx.signal, deadline]);
+      const campaigns = await svc.getRecallCampaigns(input.campaignNumber, signal);
       ctx.log.info('Campaign lookup', {
         campaignNumber: input.campaignNumber,
         campaigns: campaigns.length,
@@ -393,7 +398,7 @@ export const searchRecalls = tool('nhtsa_search_recalls', {
       const matching = campaigns.filter((campaign) =>
         matchesDateRange(campaign.receivedDate, dateRange),
       );
-      const remainingMs = Math.max(0, deadlineMs - Date.now());
+      const remainingMs = deadline.aborted ? 0 : Math.max(0, deadlineMs - Date.now());
       const waitMs = Math.min(20_000, remainingMs);
       ctx.signal.throwIfAborted();
       const [reports, links] = await Promise.all([
@@ -401,12 +406,7 @@ export const searchRecalls = tool('nhtsa_search_recalls', {
           ? svc.getRecallCompletionWithin(waitMs, ctx.signal)
           : undefined,
         matching.length && options && remainingMs > 0
-          ? documentIndex(
-              'recalls',
-              input.campaignNumber.toUpperCase(),
-              ctx.signal,
-              AbortSignal.timeout(remainingMs),
-            )
+          ? documentIndex('recalls', input.campaignNumber.toUpperCase(), ctx.signal, deadline)
           : undefined,
       ]);
       ctx.signal.throwIfAborted();
@@ -467,7 +467,7 @@ export const searchRecalls = tool('nhtsa_search_recalls', {
           offset: input.offset ?? 0,
         });
       }
-      const signal = AbortSignal.any([ctx.signal, AbortSignal.timeout(45_000)]);
+      const signal = AbortSignal.any([ctx.signal, AbortSignal.timeout(CALL_TIMEOUT_MS)]);
       const {
         rows: all,
         alternate,

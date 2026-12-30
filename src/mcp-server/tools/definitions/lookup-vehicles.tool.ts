@@ -37,6 +37,9 @@ const PAGE = {
   maxLimit: 200,
 } as const satisfies PageLimit;
 
+/** Bounds one live VPIC lookup, retries and multi-page walks included. */
+const CALL_TIMEOUT_MS = 45_000;
+
 /** The recovery every empty make-scoped lookup closes with. */
 const VERIFY_MAKE =
   'Verify the make spelling with operation="makes", passing part of the name as make.';
@@ -304,8 +307,9 @@ export const lookupVehicles = tool('nhtsa_lookup_vehicles', {
 
     switch (input.operation) {
       case 'makes': {
+        const signal = AbortSignal.any([ctx.signal, AbortSignal.timeout(CALL_TIMEOUT_MS)]);
         // Folding a substring would make IC match AMERI-CAMP.
-        const makes = await svc.getAllMakes(ctx.signal);
+        const makes = await svc.getAllMakes(signal);
         const filter = input.make && localText(input.make).toUpperCase();
         const key = filter && makeKey(filter);
         const all = filter
@@ -344,7 +348,7 @@ export const lookupVehicles = tool('nhtsa_lookup_vehicles', {
         if (!input.make) {
           throw ctx.fail('missing_operation_arg', '"make" is required for the "models" operation.');
         }
-        const signal = AbortSignal.any([ctx.signal, AbortSignal.timeout(45_000)]);
+        const signal = AbortSignal.any([ctx.signal, AbortSignal.timeout(CALL_TIMEOUT_MS)]);
         const {
           rows: all,
           alternate,
@@ -392,7 +396,7 @@ export const lookupVehicles = tool('nhtsa_lookup_vehicles', {
             '"make" is required for the "vehicle_types" operation.',
           );
         }
-        const signal = AbortSignal.any([ctx.signal, AbortSignal.timeout(45_000)]);
+        const signal = AbortSignal.any([ctx.signal, AbortSignal.timeout(CALL_TIMEOUT_MS)]);
         const {
           rows: all,
           alternate,
@@ -433,7 +437,8 @@ export const lookupVehicles = tool('nhtsa_lookup_vehicles', {
             '"manufacturer" is required for the "manufacturer" operation.',
           );
         }
-        const all = await svc.getManufacturer(input.manufacturer, ctx.signal);
+        const signal = AbortSignal.any([ctx.signal, AbortSignal.timeout(CALL_TIMEOUT_MS)]);
+        const all = await svc.getManufacturer(input.manufacturer, signal);
         const slice = all.slice(offset, offset + limit);
         const capped = all.length >= MANUFACTURER_RESULT_CAP;
         ctx.log.info('VPIC manufacturer lookup', {
@@ -496,7 +501,11 @@ export const lookupVehicles = tool('nhtsa_lookup_vehicles', {
          * caller abort rejects every wait, the recall one included, and fails the call.
          */
         const failed = new AbortController();
-        const signal = AbortSignal.any([ctx.signal, failed.signal, AbortSignal.timeout(45_000)]);
+        const signal = AbortSignal.any([
+          ctx.signal,
+          failed.signal,
+          AbortSignal.timeout(CALL_TIMEOUT_MS),
+        ]);
         const load = <T>(request: Promise<T>) =>
           request.catch((error: unknown) => {
             failed.abort(error);

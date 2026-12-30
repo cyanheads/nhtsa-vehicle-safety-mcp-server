@@ -6,7 +6,7 @@
 import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 /** Keeps the real MANUFACTURER_RESULT_CAP so cap assertions track the service constant. */
 vi.mock('@/services/nhtsa/nhtsa-service.js', async (importOriginal) => ({
@@ -22,6 +22,7 @@ vi.mock('@/config/server-config.js', () => ({ getServerConfig: () => serverConfi
 import { lookupVehicles } from '@/mcp-server/tools/definitions/lookup-vehicles.tool.js';
 import { getNhtsaService, MANUFACTURER_RESULT_CAP } from '@/services/nhtsa/nhtsa-service.js';
 import { firstText, readerText } from '../../../helpers/content.js';
+import { useFakeDeadlines } from '../../../helpers/fake-deadlines.js';
 
 const mockService = {
   getAllMakes: vi.fn(),
@@ -1134,5 +1135,197 @@ describe('lookupVehicles — dataset_models recall list (#61)', () => {
     });
     expect(result.structuredContent).not.toHaveProperty('datasetModels');
     expect(readerText(result.content)).toContain('The caller cancelled the request.');
+  });
+});
+
+describe('lookupVehicles — live call deadlines (#111)', () => {
+  let deadlines: ReturnType<typeof useFakeDeadlines>;
+
+  /** One full 100-row VPIC manufacturer page so `getManufacturer` advances to the next page. */
+  function manufacturerPage(page: number) {
+    return Response.json({
+      Count: 100,
+      Results: Array.from({ length: 100 }, (_, i) => ({
+        Country: 'UNITED STATES (USA)',
+        Mfr_ID: (page - 1) * 100 + i + 1,
+        Mfr_Name: `Maker ${page}-${i + 1}`,
+        VehicleTypes: [{ IsPrimary: true, Name: 'Passenger Car', Id: 2 }],
+      })),
+    });
+  }
+
+  beforeEach(async () => {
+    deadlines = useFakeDeadlines();
+    const actual = await vi.importActual<typeof import('@/services/nhtsa/nhtsa-service.js')>(
+      '@/services/nhtsa/nhtsa-service.js',
+    );
+    vi.mocked(getNhtsaService).mockReturnValue(new actual.NhtsaService());
+  });
+
+  afterEach(() => {
+    deadlines.restore();
+    vi.unstubAllGlobals();
+  });
+
+  it('aborts a stalling makes lookup immediately as RequestCancelled when ctx.signal aborts', async () => {
+    const fetchMock = deadlines.hangingFetch();
+    vi.stubGlobal('fetch', fetchMock);
+    const caller = new AbortController();
+
+    const call = runToolContract(
+      lookupVehicles,
+      { operation: 'makes' },
+      { context: { signal: caller.signal } },
+    );
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    caller.abort(new DOMException('Caller cancelled makes.', 'AbortError'));
+    const result = await call;
+
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.RequestCancelled },
+    });
+    expect(readerText(result.content)).toContain('Caller cancelled makes.');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('aborts a multi-page manufacturer walk immediately as RequestCancelled when ctx.signal aborts', async () => {
+    const caller = new AbortController();
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      const page = Number(new URL(url).searchParams.get('page'));
+      return page === 1
+        ? Promise.resolve(manufacturerPage(1))
+        : deadlines.hangingPromise(init?.signal);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const call = runToolContract(
+      lookupVehicles,
+      { operation: 'manufacturer', manufacturer: 'Maker' },
+      { context: { signal: caller.signal } },
+    );
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    caller.abort(new DOMException('Caller cancelled manufacturer.', 'AbortError'));
+    const result = await call;
+
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.RequestCancelled },
+    });
+    expect(readerText(result.content)).toContain('Caller cancelled manufacturer.');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('stops a stalling makes lookup at 45 s across retries with Timeout', async () => {
+    const fetchMock = deadlines.hangingFetch();
+    vi.stubGlobal('fetch', fetchMock);
+
+    let settled: Awaited<ReturnType<typeof runToolContract>> | undefined;
+    const call = runToolContract(lookupVehicles, { operation: 'makes' }).then((result) => {
+      settled = result;
+      return result;
+    });
+
+    await vi.advanceTimersByTimeAsync(44_999);
+    expect(settled).toBeUndefined();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(settled).toBeDefined();
+    const result = await call;
+
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.Timeout,
+        message: 'NHTSA did not respond in time. Retry the request.',
+      },
+    });
+    expect(readerText(result.content)).toContain(
+      'NHTSA did not respond in time. Retry the request.',
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('bounds a multi-page manufacturer walk to one 45 s total deadline across pages', async () => {
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      const page = Number(new URL(url).searchParams.get('page'));
+      return page <= 2
+        ? deadlines.delayedResponse(init?.signal, 20_000, () => manufacturerPage(page))
+        : deadlines.hangingPromise(init?.signal);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    let settled: Awaited<ReturnType<typeof runToolContract>> | undefined;
+    const call = runToolContract(lookupVehicles, {
+      operation: 'manufacturer',
+      manufacturer: 'Maker',
+    }).then((result) => {
+      settled = result;
+      return result;
+    });
+
+    await vi.advanceTimersByTimeAsync(44_999);
+    expect(settled).toBeUndefined();
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(settled).toBeDefined();
+    const result = await call;
+
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.Timeout,
+        message: 'NHTSA did not respond in time. Retry the request.',
+      },
+    });
+    expect(readerText(result.content)).toContain(
+      'NHTSA did not respond in time. Retry the request.',
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it('bounds a manufacturer retry loop after an earlier page under the same 45 s deadline', async () => {
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      const page = Number(new URL(url).searchParams.get('page'));
+      return page === 1
+        ? deadlines.delayedResponse(init?.signal, 10_000, () => manufacturerPage(1))
+        : deadlines.hangingPromise(init?.signal);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    let settled: Awaited<ReturnType<typeof runToolContract>> | undefined;
+    const call = runToolContract(lookupVehicles, {
+      operation: 'manufacturer',
+      manufacturer: 'Maker',
+    }).then((result) => {
+      settled = result;
+      return result;
+    });
+
+    await vi.advanceTimersByTimeAsync(44_999);
+    expect(settled).toBeUndefined();
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(settled).toBeDefined();
+    const result = await call;
+
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.Timeout,
+        message: 'NHTSA did not respond in time. Retry the request.',
+      },
+    });
+    expect(readerText(result.content)).toContain(
+      'NHTSA did not respond in time. Retry the request.',
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 });

@@ -4,13 +4,14 @@
  */
 
 import { z } from '@cyanheads/mcp-ts-core';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import {
   createMockContext,
   getEnrichment,
   type MockContextLogger,
   runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('@/services/nhtsa/nhtsa-service.js', () => ({
   getNhtsaService: vi.fn(),
@@ -24,6 +25,7 @@ vi.mock('@/config/server-config.js', () => ({ getServerConfig: () => serverConfi
 import { decodeVin } from '@/mcp-server/tools/definitions/decode-vin.tool.js';
 import { getNhtsaService } from '@/services/nhtsa/nhtsa-service.js';
 import { firstText, readerText } from '../../../helpers/content.js';
+import { useFakeDeadlines } from '../../../helpers/fake-deadlines.js';
 import { hostile } from '../../../helpers/hostile.js';
 
 const mockService = {
@@ -271,7 +273,10 @@ describe('decodeVin — VIN grammar (#49)', () => {
     await decodeVin.handler(decodeVin.input.parse({ vin }), ctx);
 
     expect(mockService.decodeVin).not.toHaveBeenCalled();
-    expect(mockService.decodeVinBatch).toHaveBeenCalledWith([{ vin: A }, { vin: B }], ctx.signal);
+    expect(mockService.decodeVinBatch).toHaveBeenCalledWith(
+      [{ vin: A }, { vin: B }],
+      expect.any(AbortSignal),
+    );
     expect(getEnrichment(ctx).effectiveQuery).toBe('2 VINs (batch)');
   });
 
@@ -283,7 +288,7 @@ describe('decodeVin — VIN grammar (#49)', () => {
 
     expect(mockService.decodeVinBatch).toHaveBeenCalledWith(
       [{ vin: A }, { vin: B }, { vin: '5YJ3E1EA*KF' }],
-      ctx.signal,
+      expect.any(AbortSignal),
     );
     expect(getEnrichment(ctx).effectiveQuery).toBe('3 VINs (batch)');
   });
@@ -294,7 +299,7 @@ describe('decodeVin — VIN grammar (#49)', () => {
     const ctx = createMockContext({ errors: decodeVin.errors });
     await decodeVin.handler(decodeVin.input.parse({ vin: `${A},2003`, modelYear: 1999 }), ctx);
 
-    expect(mockService.decodeVin).toHaveBeenCalledWith(A, 2003, ctx.signal);
+    expect(mockService.decodeVin).toHaveBeenCalledWith(A, 2003, expect.any(AbortSignal));
   });
 
   it('gives a VIN,YYYY batch entry its own year over modelYear, and modelYear to the rest', async () => {
@@ -312,7 +317,7 @@ describe('decodeVin — VIN grammar (#49)', () => {
         { vin: B, modelYear: 2021 },
         { vin: '5YJ3E1EA*KF', modelYear: 2019 },
       ],
-      ctx.signal,
+      expect.any(AbortSignal),
     );
   });
 
@@ -322,7 +327,7 @@ describe('decodeVin — VIN grammar (#49)', () => {
     const ctx = createMockContext({ errors: decodeVin.errors });
     await decodeVin.handler(decodeVin.input.parse({ vin: `１${A.slice(1)}` }), ctx);
 
-    expect(mockService.decodeVin).toHaveBeenCalledWith(A, undefined, ctx.signal);
+    expect(mockService.decodeVin).toHaveBeenCalledWith(A, undefined, expect.any(AbortSignal));
   });
 
   it.each([
@@ -341,7 +346,7 @@ describe('decodeVin — VIN grammar (#49)', () => {
     const ctx = createMockContext({ errors: decodeVin.errors });
     await decodeVin.handler(decodeVin.input.parse({ vin }), ctx);
 
-    expect(mockService.decodeVin).toHaveBeenCalledWith(vin, undefined, ctx.signal);
+    expect(mockService.decodeVin).toHaveBeenCalledWith(vin, undefined, expect.any(AbortSignal));
   });
 
   it('trims surrounding whitespace before decoding', async () => {
@@ -350,7 +355,7 @@ describe('decodeVin — VIN grammar (#49)', () => {
     const ctx = createMockContext({ errors: decodeVin.errors });
     await decodeVin.handler(decodeVin.input.parse({ vin: ` \t${A}\r\n ` }), ctx);
 
-    expect(mockService.decodeVin).toHaveBeenCalledWith(A, undefined, ctx.signal);
+    expect(mockService.decodeVin).toHaveBeenCalledWith(A, undefined, expect.any(AbortSignal));
   });
 
   it('decodes partial VINs sent one per array entry as a batch', async () => {
@@ -361,7 +366,7 @@ describe('decodeVin — VIN grammar (#49)', () => {
 
     expect(mockService.decodeVinBatch).toHaveBeenCalledWith(
       [{ vin: '5YJ3E1EA*KF' }, { vin: '1HGCM826' }],
-      ctx.signal,
+      expect.any(AbortSignal),
     );
   });
 
@@ -807,5 +812,123 @@ describe('decodeVin — upstream text renders as itself (#59)', () => {
         ...deferredVins,
       ].join('\n'),
     );
+  });
+});
+
+describe('decodeVin — live call deadlines (#111)', () => {
+  let deadlines: ReturnType<typeof useFakeDeadlines>;
+
+  beforeEach(async () => {
+    deadlines = useFakeDeadlines();
+    const actual = await vi.importActual<typeof import('@/services/nhtsa/nhtsa-service.js')>(
+      '@/services/nhtsa/nhtsa-service.js',
+    );
+    vi.mocked(getNhtsaService).mockReturnValue(new actual.NhtsaService());
+  });
+
+  afterEach(() => {
+    deadlines.restore();
+    vi.unstubAllGlobals();
+  });
+
+  it.each([
+    ['single', { vin: '1HGCM82633A004352' }],
+    ['batch', { vin: ['1HGCM82633A004352', '5YJ3E1EA1JF000001'] }],
+  ])(
+    'aborts a stalling %s VIN decode immediately as RequestCancelled when ctx.signal aborts',
+    async (_mode, args) => {
+      const fetchMock = deadlines.hangingFetch();
+      vi.stubGlobal('fetch', fetchMock);
+      const caller = new AbortController();
+
+      const call = runToolContract(decodeVin, args, { context: { signal: caller.signal } });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      caller.abort(new DOMException('Caller cancelled VIN decode.', 'AbortError'));
+      const result = await call;
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: { code: JsonRpcErrorCode.RequestCancelled },
+      });
+      expect(readerText(result.content)).toContain('Caller cancelled VIN decode.');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([
+    ['single', { vin: '1HGCM82633A004352' }],
+    ['batch', { vin: ['1HGCM82633A004352', '5YJ3E1EA1JF000001'] }],
+  ])('stops a stalling %s VIN decode at 45 s across retries with Timeout', async (_mode, args) => {
+    const fetchMock = deadlines.hangingFetch();
+    vi.stubGlobal('fetch', fetchMock);
+
+    let settled: Awaited<ReturnType<typeof runToolContract>> | undefined;
+    const call = runToolContract(decodeVin, args).then((result) => {
+      settled = result;
+      return result;
+    });
+
+    await vi.advanceTimersByTimeAsync(44_999);
+    expect(settled).toBeUndefined();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(settled).toBeDefined();
+    const result = await call;
+
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.Timeout,
+        message: 'NHTSA did not respond in time. Retry the request.',
+      },
+    });
+    expect(readerText(result.content)).toContain(
+      'NHTSA did not respond in time. Retry the request.',
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('aborts retry backoff at the 45 s deadline without starting the third attempt', async () => {
+    let attempt = 0;
+    const fetchMock = vi.fn((_url: string, init?: RequestInit) => {
+      attempt++;
+      const delayMs = attempt === 1 ? 22_000 : 21_500;
+      return deadlines.delayedResponse(
+        init?.signal,
+        delayMs,
+        () => new Response('busy', { status: 503 }),
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    let settled: Awaited<ReturnType<typeof runToolContract>> | undefined;
+    const call = runToolContract(decodeVin, { vin: '1HGCM82633A004352' }).then((result) => {
+      settled = result;
+      return result;
+    });
+
+    // Attempt 1 ends at 22 s (+1 s backoff), attempt 2 ends at 44.5 s (2 s backoff crosses 45 s).
+    await vi.advanceTimersByTimeAsync(44_999);
+    expect(settled).toBeUndefined();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(settled).toBeDefined();
+    const result = await call;
+
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.Timeout,
+        message: 'NHTSA did not respond in time. Retry the request.',
+      },
+    });
+    expect(readerText(result.content)).toContain(
+      'NHTSA did not respond in time. Retry the request.',
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 });

@@ -17,6 +17,8 @@ const MAX_BATCH_SIZE = 50;
 /** VINs one call takes, counted after joined strings are split. */
 const MAX_VINS_PER_CALL = 500;
 const VIN_LENGTH = 17;
+/** Bounds one live VPIC decode call, retries included. */
+const CALL_TIMEOUT_MS = 45_000;
 
 /** Whitespace and `;` separate the chunks of a string; `,` separates VINs within a chunk. */
 const CHUNK_SEPARATOR = /[\s;]+/;
@@ -359,9 +361,10 @@ export const decodeVin = tool('nhtsa_decode_vin', {
     const svc = getNhtsaService();
     const [only] = toDecode;
     const isSingle = only != null && toDecode.length === 1;
+    const signal = AbortSignal.any([ctx.signal, AbortSignal.timeout(CALL_TIMEOUT_MS)]);
     const vehicles = isSingle
-      ? await svc.decodeVin(only.vin, only.modelYear, ctx.signal).then((v) => (v ? [v] : []))
-      : await svc.decodeVinBatch(toDecode, ctx.signal);
+      ? await svc.decodeVin(only.vin, only.modelYear, signal).then((v) => (v ? [v] : []))
+      : await svc.decodeVinBatch(toDecode, signal);
 
     ctx.log.info('VIN decode', {
       count: toDecode.length,

@@ -20,6 +20,7 @@ vi.mock('@/config/server-config.js', () => ({ getServerConfig: () => serverConfi
 import { searchRecalls } from '@/mcp-server/tools/definitions/search-recalls.tool.js';
 import { getNhtsaService } from '@/services/nhtsa/nhtsa-service.js';
 import { firstText, readerText } from '../../../helpers/content.js';
+import { useFakeDeadlines } from '../../../helpers/fake-deadlines.js';
 
 const mockService = {
   getRecallsByVehicle: vi.fn(),
@@ -1359,5 +1360,244 @@ describe('searchRecalls — campaign numbers through the campaignNumber endpoint
       error: { code: JsonRpcErrorCode.NotFound, data: { reason: 'campaign_not_found' } },
     });
     expect(readerText(result.content)).toContain('No recall found for campaign "99V999".');
+  });
+});
+
+describe('searchRecalls — campaign lookup deadline (#111)', () => {
+  let deadlines: ReturnType<typeof useFakeDeadlines>;
+
+  const campaignRow = {
+    Manufacturer: 'Honda (American Honda Motor Co.)',
+    NHTSACampaignNumber: '24V744000',
+    parkIt: false,
+    parkOutSide: false,
+    overTheAirUpdate: false,
+    ReportReceivedDate: '03/10/2024',
+    Component: 'STEERING',
+    PotentialNumberofUnitsAffected: 1_693_199,
+    Summary: 'Steering gearbox may bind.',
+    Consequence: 'Crash risk.',
+    Remedy: 'Replace the gearbox.',
+    Notes: 'Contact Honda customer service.',
+    ModelYear: '2024',
+    Make: 'HONDA',
+    Model: 'CIVIC',
+  };
+
+  beforeEach(async () => {
+    deadlines = useFakeDeadlines();
+    const actual = await vi.importActual<typeof import('@/services/nhtsa/nhtsa-service.js')>(
+      '@/services/nhtsa/nhtsa-service.js',
+    );
+    vi.mocked(getNhtsaService).mockReturnValue(new actual.NhtsaService());
+  });
+
+  afterEach(() => {
+    deadlines.restore();
+    vi.unstubAllGlobals();
+  });
+
+  it('aborts a stalling campaign fetch immediately as RequestCancelled when ctx.signal aborts', async () => {
+    const fetchMock = deadlines.hangingFetch();
+    vi.stubGlobal('fetch', fetchMock);
+    const caller = new AbortController();
+
+    const call = runToolContract(
+      searchRecalls,
+      { campaignNumber: '24V744000' },
+      { context: { signal: caller.signal } },
+    );
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    caller.abort(new DOMException('Caller cancelled campaign.', 'AbortError'));
+    const result = await call;
+
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.RequestCancelled },
+    });
+    expect(readerText(result.content)).toContain('Caller cancelled campaign.');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('aborts campaign enrichment immediately as RequestCancelled when ctx.signal aborts', async () => {
+    const completionGate = Promise.withResolvers<void>();
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      const { pathname } = new URL(url);
+      if (pathname === '/recalls/campaignNumber') {
+        return Promise.resolve(
+          Response.json({
+            Count: 1,
+            Message: 'Results returned successfully',
+            results: [campaignRow],
+          }),
+        );
+      }
+      if (pathname.endsWith('_Rpts.zip')) {
+        return completionGate.promise.then(() => unrelatedReport());
+      }
+      return deadlines.hangingPromise(init?.signal);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const caller = new AbortController();
+
+    try {
+      const call = runToolContract(
+        searchRecalls,
+        { campaignNumber: '24V744000', includeDocuments: true },
+        { context: { signal: caller.signal } },
+      );
+      await vi.advanceTimersByTimeAsync(2_000);
+
+      caller.abort(new DOMException('Caller cancelled enrichment.', 'AbortError'));
+      const result = await call;
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: { code: JsonRpcErrorCode.RequestCancelled },
+      });
+      expect(readerText(result.content)).toContain('Caller cancelled enrichment.');
+    } finally {
+      // Release the process-wide flat-file load slot started by the background completion refresh.
+      completionGate.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+    }
+  });
+
+  it('stops a stalling campaignNumber fetch at 45 s across retries with Timeout', async () => {
+    const fetchMock = deadlines.hangingFetch();
+    vi.stubGlobal('fetch', fetchMock);
+
+    let settled: Awaited<ReturnType<typeof runToolContract>> | undefined;
+    const call = runToolContract(searchRecalls, { campaignNumber: '24V744000' }).then((result) => {
+      settled = result;
+      return result;
+    });
+
+    await vi.advanceTimersByTimeAsync(44_999);
+    expect(settled).toBeUndefined();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(settled).toBeDefined();
+    const result = await call;
+
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.Timeout,
+        message: 'NHTSA did not respond in time. Retry the request.',
+      },
+    });
+    expect(readerText(result.content)).toContain(
+      'NHTSA did not respond in time. Retry the request.',
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('shares one 45 s deadline across getRecallCampaigns, completion wait, and documentIndex', async () => {
+    const completionGate = Promise.withResolvers<void>();
+    let campaignAttempts = 0;
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      const { pathname } = new URL(url);
+      if (pathname === '/recalls/campaignNumber') {
+        campaignAttempts++;
+        if (campaignAttempts === 1) return deadlines.hangingPromise(init?.signal);
+        // Attempt 2 starts at 31 s and responds at 35 s, leaving 10 s for enrichment.
+        return deadlines.delayedResponse(init?.signal, 4_000, () =>
+          Response.json({
+            Count: 1,
+            Message: 'Results returned successfully',
+            results: [campaignRow],
+          }),
+        );
+      }
+      if (pathname.endsWith('_Rpts.zip')) {
+        return completionGate.promise.then(() => unrelatedReport());
+      }
+      return deadlines.hangingPromise(init?.signal);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      let settled: Awaited<ReturnType<typeof runToolContract>> | undefined;
+      const call = runToolContract(searchRecalls, {
+        campaignNumber: '24V744000',
+        includeDocuments: true,
+      }).then((result) => {
+        settled = result;
+        return result;
+      });
+
+      await vi.advanceTimersByTimeAsync(44_999);
+      expect(settled).toBeUndefined();
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(settled).toBeDefined();
+      const result = await call;
+
+      expect(result.isError).not.toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        totalCount: 1,
+        recalls: [{ campaignNumber: '24V744000' }],
+        notice: expect.stringContaining(
+          'Recall completion reports are still loading. Retry later for reported counts.',
+        ),
+      });
+      expect(result.structuredContent).toMatchObject({
+        notice: expect.stringContaining('NHTSA documents could not be loaded for 24V744000.'),
+      });
+      expect(result.structuredContent).not.toHaveProperty('recalls.0.documents');
+      const text = readerText(result.content);
+      expect(text).toContain('Recall completion reports are still loading.');
+      expect(text).toContain('NHTSA documents could not be loaded for 24V744000.');
+      // One shared 45 s tool deadline; no separate remainingMs timer allocated for documentIndex.
+      const durations = deadlines.timeoutSpy.mock.calls.map(([ms]) => ms);
+      expect(durations.filter((ms) => ms === 45_000)).toHaveLength(1);
+      expect(durations).not.toContain(10_000);
+    } finally {
+      completionGate.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+    }
+  });
+
+  it('skips completion and document enrichment when the campaign fetch exhausts the 45 s budget', async () => {
+    const fetchMock = vi.fn(async (url: string) => {
+      const { pathname } = new URL(url);
+      if (pathname !== '/recalls/campaignNumber') {
+        throw new Error(`unexpected enrichment fetch: ${pathname}`);
+      }
+      vi.setSystemTime(45_000);
+      return Response.json({
+        Count: 1,
+        Message: 'Results returned successfully',
+        results: [campaignRow],
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const result = await runToolContract(searchRecalls, {
+      campaignNumber: '24V744000',
+      includeDocuments: true,
+    });
+
+    expect(result.isError).not.toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      totalCount: 1,
+      recalls: [{ campaignNumber: '24V744000' }],
+      notice: expect.stringContaining(
+        'Recall completion reports are unavailable. Retry later for reported counts.',
+      ),
+    });
+    expect(result.structuredContent).toMatchObject({
+      notice: expect.stringContaining('NHTSA documents could not be loaded for 24V744000.'),
+    });
+    expect(result.structuredContent).not.toHaveProperty('recalls.0.documents');
+    const text = readerText(result.content);
+    expect(text).toContain('Recall completion reports are unavailable.');
+    expect(text).toContain('NHTSA documents could not be loaded for 24V744000.');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(deadlines.timeoutSpy.mock.calls.map(([ms]) => ms)).toContain(45_000);
   });
 });
