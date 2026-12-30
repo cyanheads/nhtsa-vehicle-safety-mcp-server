@@ -298,9 +298,449 @@ it('says how many reports leave the severity counts incomplete', async () => {
   const notice = 'Severity is unknown on 1 of 2 matching reports';
   expect(partial.structuredContent).toMatchObject({ notice: expect.stringContaining(notice) });
   expect(readerText(partial.content)).toContain(notice);
-  expect((await call({ severity: 'serious' })).structuredContent).toMatchObject({
-    notice: expect.not.stringContaining('Severity is unknown'),
+  const filtered = await call({ severity: 'serious' });
+  const exclusion =
+    'Excluded 1 report with unknown severity when filtering by severity, so the count is a minimum.';
+  expect(filtered.structuredContent).toMatchObject({
+    reportCount: 1,
+    notice: expect.stringContaining(exclusion),
   });
+  expect((filtered.structuredContent as { notice: string }).notice).not.toContain(
+    'Severity is unknown',
+  );
+  expect(readerText(filtered.content)).toContain(exclusion);
+  expect(readerText(filtered.content)).not.toContain('Severity is unknown');
+});
+
+it('echoes normalized make and model in effectiveQuery while matching across separators and case', async () => {
+  fetch.mockResolvedValueOnce(
+    new Response(
+      crashCsv([
+        {
+          'Report ID': '13781-8739',
+          Make: 'MERCEDES BENZ',
+          Model: 'C-CLASS',
+          'Model Year': '2023',
+          'Reporting Entity': 'Waymo LLC',
+          State: 'CA',
+          'Incident Date': 'JUN-2024',
+          'Highest Injury Severity Alleged': 'Fatality',
+          Narrative: 'Vehicle encountered a motorcycle-crash ahead.',
+        },
+      ]),
+    ),
+  );
+  const pair = await call({ make: 'Mercedes-Benz', model: 'C-Class', limit: 1 });
+  expect(pair.structuredContent).toMatchObject({
+    reportCount: 1,
+    effectiveQuery: 'make=Mercedes-Benz model=C-Class',
+  });
+  expect(readerText(pair.content)).toContain('make=Mercedes-Benz model=C-Class');
+  expect(readerText(pair.content)).not.toContain('MERCEDESBENZ');
+
+  const padded = await call({
+    make: '  Mercedes\u2013Benz\u00a0 ',
+    model: '  C\u2013Class  ',
+    limit: 1,
+  });
+  expect(padded.structuredContent).toMatchObject({
+    reportCount: 1,
+    effectiveQuery: 'make=Mercedes-Benz model=C-Class',
+  });
+  expect(readerText(padded.content)).toContain('make=Mercedes-Benz model=C-Class');
+
+  const blank = await call({ make: ' \u00a0 ', model: '' });
+  expect(blank.structuredContent).toMatchObject({
+    reportCount: 1,
+    effectiveQuery: 'All reports',
+  });
+  expect(readerText(blank.content)).toContain('All reports');
+
+  const combined = await call({
+    reportId: '  13781\u20138739-1  ',
+    make: 'Mercedes-Benz',
+    model: 'C-Class',
+    modelYear: 2023,
+    reportingEntity: '  Waymo\u00a0LLC  ',
+    state: ' ca ',
+    query: '  motorcycle\u2013crash  ',
+    system: 'driver_assistance',
+    severity: 'fatality',
+    dateRange: { after: '2024-01-01', before: '2024-12-31' },
+  });
+  const expectedQuery =
+    'reportId=13781-8739 make=Mercedes-Benz model=C-Class modelYear=2023 state=CA reportingEntity=Waymo LLC query=motorcycle-crash system=driver_assistance severity=fatality dateRange(after=2024-01-01, before=2024-12-31)';
+  expect(combined.structuredContent).toMatchObject({
+    reportCount: 1,
+    effectiveQuery: expectedQuery,
+  });
+  expect(readerText(combined.content)).toContain(expectedQuery);
+});
+
+it('discloses reports with withheld narratives excluded by query without counting partially redacted narratives', async () => {
+  const cbi = '[REDACTED, MAY CONTAIN CONFIDENTIAL BUSINESS INFORMATION]';
+  fetch.mockResolvedValueOnce(
+    new Response(
+      crashCsv([
+        {
+          'Report ID': '13781-17613',
+          'Reporting Entity': 'Tesla, Inc.',
+          Make: 'TESLA',
+          Model: 'Model X',
+          'Model Year': '2023',
+          'Incident Date': 'NOV-2026',
+          State: 'CA',
+          'Crash With': 'Passenger Car',
+          'Highest Injury Severity Alleged': 'Unknown',
+          Narrative: cbi,
+          'Narrative - CBI?': 'Y',
+        },
+        {
+          'Report ID': '13781-16390',
+          'Reporting Entity': 'Tesla, Inc.',
+          Make: 'TESLA',
+          Model: 'Model Y',
+          'Model Year': '2026',
+          'Incident Date': 'AUG-2026',
+          State: 'CA',
+          'Crash With': 'Motorcycle',
+          'Highest Injury Severity Alleged': 'Unknown',
+          Narrative: cbi,
+          'Narrative - CBI?': 'Y',
+        },
+        {
+          'Report ID': '13781-17554',
+          'Reporting Entity': 'Tesla, Inc.',
+          'Automation System Engaged?': 'ADS',
+          Make: 'TESLA',
+          Model: 'Model Y',
+          'Model Year': '2026',
+          'Incident Date': 'OCT-2026',
+          State: 'TX',
+          'Crash With': 'Pickup Truck',
+          'Highest Injury Severity Alleged': 'Property Damage. No Injured Reported',
+          Narrative:
+            'Summary: Unoccupied Tesla Cybercab struck by pickup truck. Media Article: https://[XXX]',
+          'Narrative - CBI?': ' ',
+        },
+        {
+          'Report ID': '1306-17638',
+          'Reporting Entity': 'Toyota Motor Engineering & Manufacturing',
+          Make: 'LEXUS',
+          Model: 'RZ',
+          'Model Year': '2024',
+          'Incident Date': 'NOV-2026',
+          State: 'FL',
+          'Crash With': 'Other Fixed Object',
+          'Highest Injury Severity Alleged': 'Moderate W/ Hospitalization',
+          Narrative: 'On November [XXX], 2026, vehicle contacted a concrete barrier on a freeway.',
+          'Narrative - CBI?': ' ',
+        },
+      ]),
+    ),
+  );
+
+  // Zero matches + 2 withheld narratives disclosed alongside zero-match guidance; partial redaction NOT counted
+  const zero = await call({ make: 'Tesla', query: 'motorcycle' });
+  expect(zero.structuredContent).toMatchObject({
+    reportCount: 0,
+    notice: expect.stringContaining(
+      'Excluded 2 reports with no published narrative when filtering by query.',
+    ),
+  });
+  expect((zero.structuredContent as { notice: string }).notice).toContain('No reports match.');
+  expect(readerText(zero.content)).toContain(
+    'Excluded 2 reports with no published narrative when filtering by query.',
+  );
+  expect(readerText(zero.content)).toContain('No reports match.');
+
+  // Partially redacted narrative matches query while 2 withheld narratives are still disclosed
+  const partialMatch = await call({ make: 'Tesla', query: 'cybercab' });
+  expect(partialMatch.structuredContent).toMatchObject({
+    reportCount: 1,
+    reports: [{ reportId: '13781-17554' }],
+    notice: expect.stringContaining(
+      'Excluded 2 reports with no published narrative when filtering by query.',
+    ),
+  });
+  expect(readerText(partialMatch.content)).toContain(
+    'Excluded 2 reports with no published narrative when filtering by query.',
+  );
+
+  // Partially redacted Lexus narrative only — 0 missing narratives whether query matches or misses
+  const lexusHit = await call({ make: 'Lexus', query: 'barrier' });
+  expect(lexusHit.structuredContent).toMatchObject({ reportCount: 1 });
+  expect((lexusHit.structuredContent as { notice: string }).notice).not.toContain(
+    'no published narrative',
+  );
+  expect(readerText(lexusHit.content)).not.toContain('no published narrative');
+
+  const lexusMiss = await call({ make: 'Lexus', query: 'motorcycle' });
+  expect(lexusMiss.structuredContent).toMatchObject({ reportCount: 0 });
+  expect((lexusMiss.structuredContent as { notice: string }).notice).not.toContain(
+    'no published narrative',
+  );
+  expect(readerText(lexusMiss.content)).not.toContain('no published narrative');
+
+  // Quote-only query emits no missing-narrative or severity exclusion counts
+  const emptyQuotes = await call({
+    make: 'Tesla',
+    query: '""',
+    severity: 'fatality',
+    dateRange: { after: '2026-01-01' },
+  });
+  expect(emptyQuotes.structuredContent).toMatchObject({
+    reportCount: 0,
+    excludedUndated: 0,
+    notice: expect.stringContaining('Supply words in query or omit it.'),
+  });
+  expect((emptyQuotes.structuredContent as { notice: string }).notice).not.toContain('Excluded');
+  const emptyQuotesText = readerText(emptyQuotes.content);
+  expect(emptyQuotesText).toContain('Supply words in query or omit it.');
+  expect(emptyQuotesText).toContain('Excluded undated reports: 0');
+  expect(emptyQuotesText).not.toContain('no published narrative');
+  expect(emptyQuotesText).not.toContain('unknown severity');
+  expect(emptyQuotesText).not.toContain('unknown incident month');
+});
+
+it('discloses unknown-severity exclusions for known severity filters and omits minimums notice for severity=unknown', async () => {
+  fetch.mockResolvedValueOnce(
+    new Response(
+      crashCsv([
+        {
+          'Report ID': '10-1',
+          Make: 'TESLA',
+          'Highest Injury Severity Alleged': 'Fatality',
+        },
+        {
+          'Report ID': '10-2',
+          Make: 'TESLA',
+          'Highest Injury Severity Alleged': 'Serious',
+        },
+        {
+          'Report ID': '10-3',
+          Make: 'TESLA',
+          'Highest Injury Severity Alleged': 'Unknown',
+        },
+        {
+          'Report ID': '10-4',
+          Make: 'TESLA',
+          'Highest Injury Severity Alleged': '',
+        },
+      ]),
+    ),
+  );
+
+  const fatal = await call({ make: 'Tesla', severity: 'fatality' });
+  const fatalNotice =
+    'Excluded 2 reports with unknown severity when filtering by severity, so the count is a minimum.';
+  expect(fatal.structuredContent).toMatchObject({
+    reportCount: 1,
+    severityCounts: {
+      fatality: 1,
+      serious: 0,
+      moderate: 0,
+      minor: 0,
+      no_injury: 0,
+      unknown: 0,
+    },
+    notice: expect.stringContaining(fatalNotice),
+  });
+  expect((fatal.structuredContent as { notice: string }).notice).not.toContain(
+    'other severity counts are minimums',
+  );
+  expect(readerText(fatal.content)).toContain(fatalNotice);
+
+  // severity="unknown" emits neither unknown-severity exclusion nor minimums notice
+  const unknown = await call({ make: 'Tesla', severity: 'unknown' });
+  expect(unknown.structuredContent).toMatchObject({
+    reportCount: 2,
+    severityCounts: {
+      fatality: 0,
+      serious: 0,
+      moderate: 0,
+      minor: 0,
+      no_injury: 0,
+      unknown: 2,
+    },
+  });
+  const unknownNotice = (unknown.structuredContent as { notice: string }).notice;
+  expect(unknownNotice).not.toContain('Severity is unknown');
+  expect(unknownNotice).not.toContain('unknown severity');
+  expect(unknownNotice).not.toContain('minimum');
+  const unknownText = readerText(unknown.content);
+  expect(unknownText).not.toContain('Severity is unknown');
+  expect(unknownText).not.toContain('unknown severity');
+  expect(unknownText).not.toContain('minimum');
+});
+
+it('rejects known mismatches first and reports unique count only when unknown exclusions overlap', async () => {
+  const cbi = '[REDACTED, MAY CONTAIN CONFIDENTIAL BUSINESS INFORMATION]';
+  fetch.mockResolvedValueOnce(
+    new Response(
+      crashCsv([
+        // Known match
+        {
+          'Report ID': '20-1',
+          Make: 'TESLA',
+          'Incident Date': 'JUN-2024',
+          'Highest Injury Severity Alleged': 'Fatality',
+          Narrative: 'Collision involving a motorcycle.',
+        },
+        // Known pre-2024 date mismatch despite unknown severity and withheld narrative — must NOT be counted
+        {
+          'Report ID': '20-2',
+          Make: 'TESLA',
+          'Incident Date': 'DEC-2023',
+          'Highest Injury Severity Alleged': 'Unknown',
+          Narrative: cbi,
+          'Narrative - CBI?': 'Y',
+        },
+        // Known non-fatality mismatch despite withheld narrative and missing date — must NOT be counted
+        {
+          'Report ID': '20-3',
+          Make: 'TESLA',
+          'Incident Date': '',
+          'Highest Injury Severity Alleged': 'Minor',
+          Narrative: cbi,
+          'Narrative - CBI?': 'Y',
+        },
+        // Known non-matching narrative despite unknown severity and missing date — must NOT be counted
+        {
+          'Report ID': '20-4',
+          Make: 'TESLA',
+          'Incident Date': '',
+          'Highest Injury Severity Alleged': 'Unknown',
+          Narrative: 'Collided with a guardrail.',
+        },
+        // Unknown narrative + unknown severity + undated (1 row excluded by all three)
+        {
+          'Report ID': '20-5',
+          Make: 'TESLA',
+          'Incident Date': '',
+          'Highest Injury Severity Alleged': 'Unknown',
+          Narrative: cbi,
+          'Narrative - CBI?': 'Y',
+        },
+        // Unknown narrative only (fatality, 2024)
+        {
+          'Report ID': '20-6',
+          Make: 'TESLA',
+          'Incident Date': 'JUL-2024',
+          'Highest Injury Severity Alleged': 'Fatality',
+          Narrative: cbi,
+          'Narrative - CBI?': 'Y',
+        },
+        // Unknown severity only (matching narrative, 2024)
+        {
+          'Report ID': '20-7',
+          Make: 'TESLA',
+          'Incident Date': 'AUG-2024',
+          'Highest Injury Severity Alleged': 'Unknown',
+          Narrative: 'Motorcycle crossed lane.',
+        },
+      ]),
+    ),
+  );
+
+  // Overlapping exclusions across query (2), severity (2), dateRange (1) -> 3 unique reports
+  const overlap = await call({
+    make: 'Tesla',
+    query: 'motorcycle',
+    severity: 'fatality',
+    dateRange: { after: '2024-01-01' },
+  });
+  expect(overlap.structuredContent).toMatchObject({
+    reportCount: 1,
+    excludedUndated: 1,
+    reports: [{ reportId: '20-1' }],
+  });
+  const overlapNotice = (overlap.structuredContent as { notice: string }).notice;
+  for (const snippet of [
+    'Excluded 2 reports with no published narrative when filtering by query.',
+    'Excluded 2 reports with unknown severity when filtering by severity, so the count is a minimum.',
+    'Excluded 1 report with an unknown incident month.',
+    'These exclusion counts overlap and cover 3 unique reports; do not sum them.',
+  ]) {
+    expect(overlapNotice).toContain(snippet);
+    expect(readerText(overlap.content)).toContain(snippet);
+  }
+
+  // Offset past the end preserves exclusion + overlap notices alongside out-of-bounds guidance
+  const pastEnd = await call({
+    make: 'Tesla',
+    query: 'motorcycle',
+    severity: 'fatality',
+    dateRange: { after: '2024-01-01' },
+    offset: 5,
+  });
+  expect(pastEnd.structuredContent).toMatchObject({
+    reportCount: 1,
+    returned: 0,
+    excludedUndated: 1,
+  });
+  expect(readerText(pastEnd.content)).toContain('3 unique reports');
+  expect(readerText(pastEnd.content)).toContain('smaller offset');
+
+  // Disjoint exclusions (missing narrative on one report, unknown severity on another) emit no overlap notice
+  initNhtsaService();
+  fetch.mockResolvedValueOnce(
+    new Response(
+      crashCsv([
+        {
+          'Report ID': '21-1',
+          Make: 'TESLA',
+          'Highest Injury Severity Alleged': 'Fatality',
+          Narrative: cbi,
+          'Narrative - CBI?': 'Y',
+        },
+        {
+          'Report ID': '21-2',
+          Make: 'TESLA',
+          'Highest Injury Severity Alleged': 'Unknown',
+          Narrative: 'Motorcycle crossed lane.',
+        },
+      ]),
+    ),
+  );
+  const disjoint = await call({ make: 'Tesla', query: 'motorcycle', severity: 'fatality' });
+  const disjointNotice = (disjoint.structuredContent as { notice: string }).notice;
+  expect(disjoint.structuredContent).toMatchObject({ reportCount: 0 });
+  expect(disjointNotice).toContain(
+    'Excluded 1 report with no published narrative when filtering by query.',
+  );
+  expect(disjointNotice).toContain(
+    'Excluded 1 report with unknown severity when filtering by severity, so the count is a minimum.',
+  );
+  expect(disjointNotice).toContain('No reports match.');
+  expect(disjointNotice).not.toContain('overlap');
+  expect(readerText(disjoint.content)).not.toContain('overlap');
+
+  // Single unique overlapping report uses singular "1 unique report"
+  initNhtsaService();
+  fetch.mockResolvedValueOnce(
+    new Response(
+      crashCsv([
+        {
+          'Report ID': '22-1',
+          Make: 'TESLA',
+          'Highest Injury Severity Alleged': 'Unknown',
+          Narrative: cbi,
+          'Narrative - CBI?': 'Y',
+        },
+      ]),
+    ),
+  );
+  const singleOverlap = await call({ make: 'Tesla', query: 'motorcycle', severity: 'fatality' });
+  expect(singleOverlap.structuredContent).toMatchObject({
+    reportCount: 0,
+    notice: expect.stringContaining(
+      'These exclusion counts overlap and cover 1 unique report; do not sum them.',
+    ),
+  });
+  expect(readerText(singleOverlap.content)).toContain(
+    'These exclusion counts overlap and cover 1 unique report; do not sum them.',
+  );
 });
 
 it('counts a single excluded report in the singular', async () => {
@@ -308,9 +748,199 @@ it('counts a single excluded report in the singular', async () => {
     new Response(crashCsv([{}, { 'Report ID': '2-1', 'Incident Date': '' }])),
   );
   const result = await call({ dateRange: { after: '2022-01-01' } });
+  const expected =
+    'Excluded 1 report with an unknown incident month. Omit dateRange to include it.';
   expect(result.structuredContent).toMatchObject({
-    notice: expect.stringContaining('Excluded 1 report with an unknown incident month.'),
+    notice: expect.stringContaining(expected),
   });
+  expect(readerText(result.content)).toContain(expected);
+});
+
+it('qualifies the omit-dateRange guidance only when undated exclusions overlap query or severity', async () => {
+  expect(searchCrashReports.output.shape.excludedUndated.description).toBe(
+    'Reports not ruled out by other known filter values that were excluded because the incident month is unknown.',
+  );
+
+  const cbi = '[REDACTED, MAY CONTAIN CONFIDENTIAL BUSINESS INFORMATION]';
+  fetch.mockResolvedValueOnce(
+    new Response(
+      crashCsv([
+        // Known match
+        {
+          'Report ID': '30-1',
+          Make: 'TESLA',
+          'Incident Date': 'JUN-2024',
+          'Highest Injury Severity Alleged': 'Fatality',
+          Narrative: 'Collision involving a brake failure.',
+        },
+        // Two undated reports with unknown severity and withheld narratives (overlap dateRange + severity / query)
+        {
+          'Report ID': '30-2',
+          Make: 'TESLA',
+          'Incident Date': '',
+          'Highest Injury Severity Alleged': 'Unknown',
+          Narrative: cbi,
+          'Narrative - CBI?': 'Y',
+        },
+        {
+          'Report ID': '30-3',
+          Make: 'TESLA',
+          'Incident Date': '',
+          'Highest Injury Severity Alleged': 'Unknown',
+          Narrative: cbi,
+          'Narrative - CBI?': 'Y',
+        },
+      ]),
+    ),
+  );
+
+  // Overlapping dateRange + severity (plural)
+  const dateSeverity = await call({
+    make: 'Tesla',
+    severity: 'fatality',
+    dateRange: { after: '2022-01-01', before: '2025-12-31' },
+  });
+  const pluralOverlap =
+    'Excluded 2 reports with unknown incident months. Omit dateRange and any overlapping query or severity filters to include them.';
+  expect(dateSeverity.structuredContent).toMatchObject({
+    reportCount: 1,
+    excludedUndated: 2,
+    notice: expect.stringContaining(pluralOverlap),
+  });
+  expect((dateSeverity.structuredContent as { notice: string }).notice).not.toContain(
+    'Omit dateRange to include',
+  );
+  expect(readerText(dateSeverity.content)).toContain(pluralOverlap);
+  expect(readerText(dateSeverity.content)).not.toContain('Omit dateRange to include');
+
+  // Non-overlapping dateRange alone keeps existing wording (plural)
+  const dateOnly = await call({
+    make: 'Tesla',
+    dateRange: { after: '2022-01-01', before: '2025-12-31' },
+  });
+  const pluralDirect =
+    'Excluded 2 reports with unknown incident months. Omit dateRange to include them.';
+  expect(dateOnly.structuredContent).toMatchObject({
+    reportCount: 1,
+    excludedUndated: 2,
+    notice: expect.stringContaining(pluralDirect),
+  });
+  expect(readerText(dateOnly.content)).toContain(pluralDirect);
+
+  // Single overlapping dateRange + query uses singular "include it."
+  initNhtsaService();
+  fetch.mockResolvedValueOnce(
+    new Response(
+      crashCsv([
+        {
+          'Report ID': '31-1',
+          Make: 'TESLA',
+          'Incident Date': '',
+          'Highest Injury Severity Alleged': 'Fatality',
+          Narrative: cbi,
+          'Narrative - CBI?': 'Y',
+        },
+      ]),
+    ),
+  );
+  const singleDateQuery = await call({
+    make: 'Tesla',
+    query: 'brake',
+    dateRange: { after: '2024-01-01' },
+  });
+  const singularOverlap =
+    'Excluded 1 report with an unknown incident month. Omit dateRange and any overlapping query or severity filters to include it.';
+  expect(singleDateQuery.structuredContent).toMatchObject({
+    reportCount: 0,
+    excludedUndated: 1,
+    notice: expect.stringContaining(singularOverlap),
+  });
+  expect(readerText(singleDateQuery.content)).toContain(singularOverlap);
+
+  // Mixed: 1 undated overlapping + 1 undated non-overlapping still qualifies wording
+  initNhtsaService();
+  fetch.mockResolvedValueOnce(
+    new Response(
+      crashCsv([
+        {
+          'Report ID': '32-1',
+          Make: 'TESLA',
+          'Incident Date': '',
+          'Highest Injury Severity Alleged': 'Unknown',
+          Narrative: 'Collision involving a brake failure.',
+        },
+        {
+          'Report ID': '32-2',
+          Make: 'TESLA',
+          'Incident Date': '',
+          'Highest Injury Severity Alleged': 'Fatality',
+          Narrative: 'Collision involving a brake failure.',
+        },
+      ]),
+    ),
+  );
+  const mixed = await call({
+    make: 'Tesla',
+    severity: 'fatality',
+    dateRange: { after: '2024-01-01' },
+  });
+  expect(mixed.structuredContent).toMatchObject({
+    reportCount: 0,
+    excludedUndated: 2,
+    notice: expect.stringContaining(pluralOverlap),
+  });
+  expect(readerText(mixed.content)).toContain(pluralOverlap);
+
+  // 3-way disjoint exclusions keep direct "Omit dateRange to include it."
+  initNhtsaService();
+  fetch.mockResolvedValueOnce(
+    new Response(
+      crashCsv([
+        // Excluded only by query (missing narrative)
+        {
+          'Report ID': '33-1',
+          Make: 'TESLA',
+          'Incident Date': 'JUN-2024',
+          'Highest Injury Severity Alleged': 'Fatality',
+          Narrative: cbi,
+          'Narrative - CBI?': 'Y',
+        },
+        // Excluded only by severity (unknown severity)
+        {
+          'Report ID': '33-2',
+          Make: 'TESLA',
+          'Incident Date': 'JUN-2024',
+          'Highest Injury Severity Alleged': 'Unknown',
+          Narrative: 'Collision involving a brake failure.',
+        },
+        // Excluded only by dateRange (undated, known matching severity & narrative)
+        {
+          'Report ID': '33-3',
+          Make: 'TESLA',
+          'Incident Date': '',
+          'Highest Injury Severity Alleged': 'Fatality',
+          Narrative: 'Collision involving a brake failure.',
+        },
+      ]),
+    ),
+  );
+  const disjointThreeWay = await call({
+    make: 'Tesla',
+    query: 'brake',
+    severity: 'fatality',
+    dateRange: { after: '2024-01-01' },
+  });
+  const singularDirect =
+    'Excluded 1 report with an unknown incident month. Omit dateRange to include it.';
+  expect(disjointThreeWay.structuredContent).toMatchObject({
+    reportCount: 0,
+    excludedUndated: 1,
+    notice: expect.stringContaining(singularDirect),
+  });
+  expect((disjointThreeWay.structuredContent as { notice: string }).notice).not.toContain(
+    'overlap',
+  );
+  expect(readerText(disjointThreeWay.content)).toContain(singularDirect);
 });
 
 it('clamps large pages and distinguishes no matches from a quoted empty query', async () => {

@@ -133,7 +133,9 @@ export const searchCrashReports = tool(TOOL_NAME, {
       .describe('Matching report counts by alleged severity before pagination.'),
     excludedUndated: z
       .number()
-      .describe('Otherwise matching reports excluded because the incident month is unknown.'),
+      .describe(
+        'Reports not ruled out by other known filter values that were excluded because the incident month is unknown.',
+      ),
     returned: z.number().describe('Reports on this page.'),
     offset: z.number().describe('Starting offset.'),
     limit: z.number().describe('Applied page size.'),
@@ -144,7 +146,9 @@ export const searchCrashReports = tool(TOOL_NAME, {
   }),
   enrichment: {
     effectiveQuery: z.string().describe('Active filters, or all reports.'),
-    notice: z.string().describe('Interpretation, coverage and paging guidance.'),
+    notice: z
+      .string()
+      .describe('Interpretation, coverage, unknown-value exclusion and paging guidance.'),
   },
   enrichmentTrailer: { notice: { render: renderNotice } },
   errors: [
@@ -179,8 +183,10 @@ export const searchCrashReports = tool(TOOL_NAME, {
     const citation = input.reportId && requestText(input.reportId);
     const reportId = citation && /^(\d+-\d+)(?:-\d+)?$/.exec(citation)?.[1];
     if (citation && !reportId) throw ctx.fail('invalid_report_id', 'Invalid crash report ID.');
-    const make = input.make && makeKey(input.make.trim());
-    const model = input.model && localText(input.model).trim().toLowerCase();
+    const make = input.make && localText(input.make).trim();
+    const makeMatch = make && makeKey(make);
+    const model = input.model && localText(input.model).trim();
+    const modelMatch = model?.toLowerCase();
     const state = input.state?.trim().toUpperCase();
     const entity = input.reportingEntity && localText(input.reportingEntity).trim();
     const matchesEntity = entity && componentMatcher(entity);
@@ -207,32 +213,50 @@ export const searchCrashReports = tool(TOOL_NAME, {
       unknown: 0,
     };
     let reportsWithoutIncidentId = 0;
+    let excludedNoNarrative = 0;
+    let excludedUnknownSeverity = 0;
     let excludedUndated = 0;
-    const matches = rows.filter((row) => {
-      if (reportId && reportId !== row.reportId) return false;
-      if (make && (!row.make || makeKey(row.make) !== make)) return false;
-      if (model && (!row.model || localText(row.model).toLowerCase() !== model)) return false;
-      if (input.modelYear !== undefined && row.modelYear !== input.modelYear) return false;
-      if (input.system && row.system !== input.system) return false;
-      if (state && row.state?.toUpperCase() !== state) return false;
-      if (matchesEntity && (!row.reportingEntity || !matchesEntity(row.reportingEntity)))
-        return false;
-      const group = severityGroup(row.severity);
-      if (input.severity && input.severity !== group) return false;
-      if (terms && !matchesTerms(terms, row.narrative)) return false;
-      if (range) {
-        if (!row.incidentMonth) {
-          excludedUndated++;
-          return false;
-        }
-        if ((after && row.incidentMonth < after) || (before && row.incidentMonth > before))
-          return false;
-      }
-      severityCounts[group]++;
-      if (row.incidentId) incidents.add(row.incidentId);
-      else reportsWithoutIncidentId++;
-      return true;
-    });
+    let undatedOverlaps = false;
+    let excludedUnique = 0;
+    const matches =
+      terms?.length === 0
+        ? []
+        : rows.filter((row) => {
+            if (reportId && reportId !== row.reportId) return false;
+            if (makeMatch && (!row.make || makeKey(row.make) !== makeMatch)) return false;
+            if (modelMatch && (!row.model || localText(row.model).toLowerCase() !== modelMatch))
+              return false;
+            if (input.modelYear !== undefined && row.modelYear !== input.modelYear) return false;
+            if (input.system && row.system !== input.system) return false;
+            if (state && row.state?.toUpperCase() !== state) return false;
+            if (matchesEntity && (!row.reportingEntity || !matchesEntity(row.reportingEntity)))
+              return false;
+            const group = severityGroup(row.severity);
+            const unknownSeverity =
+              input.severity !== undefined && input.severity !== 'unknown' && group === 'unknown';
+            if (input.severity && !unknownSeverity && input.severity !== group) return false;
+            const missingNarrative = terms !== undefined && !row.narrative;
+            if (terms && !missingNarrative && !matchesTerms(terms, row.narrative)) return false;
+            const undated = range !== undefined && !row.incidentMonth;
+            if (range && row.incidentMonth) {
+              if ((after && row.incidentMonth < after) || (before && row.incidentMonth > before))
+                return false;
+            }
+            if (missingNarrative || unknownSeverity || undated) {
+              if (missingNarrative) excludedNoNarrative++;
+              if (unknownSeverity) excludedUnknownSeverity++;
+              if (undated) {
+                excludedUndated++;
+                if (missingNarrative || unknownSeverity) undatedOverlaps = true;
+              }
+              excludedUnique++;
+              return false;
+            }
+            severityCounts[group]++;
+            if (row.incidentId) incidents.add(row.incidentId);
+            else reportsWithoutIncidentId++;
+            return true;
+          });
     const reports = matches
       .slice(offset, offset + limit)
       .map(({ narrative, ...row }) =>
@@ -241,11 +265,27 @@ export const searchCrashReports = tool(TOOL_NAME, {
     const page = { totalCount: matches.length, returned: reports.length, offset, limit };
     const clamp = limitClampNotice(cap, page);
     if (clamp) notices.push(clamp);
-    if (excludedUndated)
+    if (excludedNoNarrative)
       notices.push(
-        `Excluded ${excludedUndated} ${pluralize(excludedUndated, 'report with an unknown incident month', 'reports with unknown incident months')}. Omit dateRange to include ${pluralize(excludedUndated, 'it', 'them')}.`,
+        `Excluded ${excludedNoNarrative} ${pluralize(excludedNoNarrative, 'report')} with no published narrative when filtering by query.`,
       );
-    if (severityCounts.unknown)
+    if (excludedUnknownSeverity)
+      notices.push(
+        `Excluded ${excludedUnknownSeverity} ${pluralize(excludedUnknownSeverity, 'report')} with unknown severity when filtering by severity, so the count is a minimum.`,
+      );
+    if (excludedUndated) {
+      const omit = undatedOverlaps
+        ? 'dateRange and any overlapping query or severity filters'
+        : 'dateRange';
+      notices.push(
+        `Excluded ${excludedUndated} ${pluralize(excludedUndated, 'report with an unknown incident month', 'reports with unknown incident months')}. Omit ${omit} to include ${pluralize(excludedUndated, 'it', 'them')}.`,
+      );
+    }
+    if (excludedNoNarrative + excludedUnknownSeverity + excludedUndated > excludedUnique)
+      notices.push(
+        `These exclusion counts overlap and cover ${excludedUnique} unique ${pluralize(excludedUnique, 'report')}; do not sum them.`,
+      );
+    if (!input.severity && severityCounts.unknown)
       notices.push(
         `Severity is unknown on ${severityCounts.unknown} of ${matches.length} matching reports, so the other severity counts are minimums.`,
       );
