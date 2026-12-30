@@ -234,6 +234,40 @@ describe('getSafetyRatings', () => {
       getSafetyRatings.input.parse({ make: 'Toyota', model: 'Camry', modelYear: 2020 }).modelYear,
     ).toBe(2020);
   });
+
+  it.each([
+    ['4x2' as const, 1705, '2006 Chrysler 300 4-DR', 0.109, '10.9%'],
+    ['4x4' as const, 1744, '2006 Jeep Wrangler 2-DR.', 0.198, '19.8%'],
+  ])(
+    'preserves single-drivetrain rollover (%s) across structuredContent and content[]',
+    async (drivetrain, vehicleId, vehicleDescription, probability, pct) => {
+      mockService.getSafetyRating.mockResolvedValue({
+        ...sampleRating,
+        vehicleId,
+        vehicleDescription,
+        rollover: { drivetrain, rating: '4', probability, dynamicTipResult: 'No Tip' },
+      });
+
+      const result = await runToolContract(getSafetyRatings, { vehicleId });
+      expect(result.structuredContent).toHaveProperty('ratings.0.rollover', {
+        drivetrain,
+        rating: '4',
+        probability,
+        dynamicTipResult: 'No Tip',
+      });
+      expect(readerText(result.content)).toContain(
+        `Rollover\n${drivetrain}: ★★★★☆ (4/5) | Probability: ${pct} | Tip test: No Tip`,
+      );
+    },
+  );
+
+  it('rejects invalid rollover drivetrain values in output schema', () => {
+    expect(() =>
+      getSafetyRatings.output.parse({
+        ratings: [{ ...sampleRating, rollover: { ...sampleRating.rollover, drivetrain: 'AWD' } }],
+      }),
+    ).toThrow();
+  });
 });
 
 /** The rendered markdown's variant (level-2) heading lines, as written. */

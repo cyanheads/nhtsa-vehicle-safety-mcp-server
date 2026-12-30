@@ -6,6 +6,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   formatRecallAdvisories,
+  formatRollover,
   formatRolloverProbability,
   formatStars,
   formatText,
@@ -161,6 +162,89 @@ describe('formatRecallAdvisories', () => {
 
   it('reports the absent case distinctly from an all-false one', () => {
     expect(formatRecallAdvisories({})).toBe('None reported by NHTSA');
+  });
+});
+
+describe('formatRollover', () => {
+  it('renders unsplit rollover without a drivetrain label in standalone and profile layouts', () => {
+    const rollover = { rating: '5', probability: 0.099, dynamicTipResult: 'No Tip' };
+    expect(formatRollover(rollover, 'standalone')).toEqual([
+      '### Rollover',
+      'Rating: ★★★★★ (5/5)',
+      'Probability: 9.9% | Tip test: No Tip',
+    ]);
+    expect(formatRollover(rollover, 'profile')).toEqual([
+      '**Rollover:** ★★★★★ (5/5) | Probability: 9.9% | Tip test: No Tip',
+    ]);
+  });
+
+  it('renders unrated and sparse rollover records without inventing measurements', () => {
+    expect(formatRollover({ rating: 'Not Rated' }, 'standalone')).toEqual([
+      '### Rollover',
+      'Rating: Not Rated',
+      'Probability: Not available | Tip test: Not available',
+    ]);
+    expect(formatRollover({}, 'profile')).toEqual([
+      '**Rollover:** Not available | Probability: Not available | Tip test: Not available',
+    ]);
+  });
+
+  it('renders dual-rated rollover with separate 4x4 and 4x2 lines in both layouts', () => {
+    const rollover = {
+      rating: '3',
+      probability: 0.228,
+      dynamicTipResult: 'No Tip',
+      twoWheelDrive: { rating: '3', probability: 0.283, dynamicTipResult: 'Tip' },
+    };
+    const expectedRows = [
+      '4x4: ★★★☆☆ (3/5) | Probability: 22.8% | Tip test: No Tip',
+      '4x2: ★★★☆☆ (3/5) | Probability: 28.3% | Tip test: Tip',
+    ];
+    expect(formatRollover(rollover, 'standalone')).toEqual(['### Rollover', ...expectedRows]);
+    expect(formatRollover(rollover, 'profile')).toEqual(['**Rollover:**', ...expectedRows]);
+  });
+
+  it('renders single-drivetrain 4x2 and 4x4 rollover with the drivetrain prefix in both layouts', () => {
+    const fourByTwo = {
+      drivetrain: '4x2' as const,
+      rating: '4',
+      probability: 0.109,
+      dynamicTipResult: 'No Tip',
+    };
+    const expected4x2 = '4x2: ★★★★☆ (4/5) | Probability: 10.9% | Tip test: No Tip';
+    expect(formatRollover(fourByTwo, 'standalone')).toEqual(['### Rollover', expected4x2]);
+    expect(formatRollover(fourByTwo, 'profile')).toEqual(['**Rollover:**', expected4x2]);
+
+    const fourByFour = {
+      drivetrain: '4x4' as const,
+      rating: '4',
+      probability: 0.198,
+      dynamicTipResult: 'No Tip',
+    };
+    const expected4x4 = '4x4: ★★★★☆ (4/5) | Probability: 19.8% | Tip test: No Tip';
+    expect(formatRollover(fourByFour, 'standalone')).toEqual(['### Rollover', expected4x4]);
+    expect(formatRollover(fourByFour, 'profile')).toEqual(['**Rollover:**', expected4x4]);
+
+    // Missing tip/probability still renders the drivetrain label without inventing values.
+    const sparse4x2 = { drivetrain: '4x2' as const, rating: '4' };
+    expect(formatRollover(sparse4x2, 'standalone')).toEqual([
+      '### Rollover',
+      '4x2: ★★★★☆ (4/5) | Probability: Not available | Tip test: Not available',
+    ]);
+  });
+
+  it('escapes Markdown-active upstream strings in rollover text', () => {
+    const rendered = formatRollover(
+      { rating: 'Not *Rated*', dynamicTipResult: 'No [Tip](url)' },
+      'standalone',
+    ).join('\n');
+    expect(read(rendered)).toBe(
+      [
+        'Rollover',
+        'Rating: Not *Rated*',
+        'Probability: Not available | Tip test: No [Tip](url)',
+      ].join('\n'),
+    );
   });
 });
 

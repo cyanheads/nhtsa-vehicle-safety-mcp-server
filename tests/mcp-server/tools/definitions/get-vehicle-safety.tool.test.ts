@@ -574,6 +574,38 @@ describe('getVehicleSafety', () => {
       getVehicleSafety.input.parse({ make: 'Toyota', model: 'Camry', modelYear: 2020 }).modelYear,
     ).toBe(2020);
   });
+
+  it.each([
+    ['4x2' as const, 1705, '2006 Chrysler 300 4-DR', 'Chrysler', '300', 0.109, '10.9%'],
+    ['4x4' as const, 1744, '2006 Jeep Wrangler 2-DR.', 'Jeep', 'Wrangler', 0.198, '19.8%'],
+  ])(
+    'preserves single-drivetrain rollover (%s) in profile structuredContent and content[]',
+    async (drivetrain, vehicleId, vehicleDescription, make, model, probability, pct) => {
+      mockService.getSafetyRatingVariants.mockResolvedValue([{ vehicleId, vehicleDescription }]);
+      mockService.getSafetyRating.mockResolvedValue({
+        vehicleId,
+        vehicleDescription,
+        overallRating: 'Not Rated',
+        frontalCrash: { driverSide: '4', passengerSide: '4' },
+        sideCrash: {},
+        rollover: { drivetrain, rating: '4', probability, dynamicTipResult: 'No Tip' },
+        adasFeatures: {},
+      });
+      mockService.getRecallsByVehicle.mockResolvedValue([]);
+      mockService.getComplaintsByVehicle.mockResolvedValue([]);
+
+      const result = await runToolContract(getVehicleSafety, { make, model, modelYear: 2006 });
+      expect(result.structuredContent).toHaveProperty('safetyRatings.0.rollover', {
+        drivetrain,
+        rating: '4',
+        probability,
+        dynamicTipResult: 'No Tip',
+      });
+      expect(readerText(result.content)).toContain(
+        `Rollover:\n${drivetrain}: ★★★★☆ (4/5) | Probability: ${pct} | Tip test: No Tip`,
+      );
+    },
+  );
 });
 
 describe('getVehicleSafety — defect investigations covering the vehicle (#64)', () => {

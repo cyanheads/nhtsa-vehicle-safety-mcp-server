@@ -79,27 +79,30 @@ export function formatRolloverProbability(probability?: number): string {
 
 type Rating = z.infer<typeof safetyRatingSchema>;
 
-/** NCAP only identifies the drivetrains when it reports both scores. */
+/** Split pre-2011 records identify their drivetrain via `drivetrain` and `twoWheelDrive`. */
 export function formatRollover(
   rollover: Rating['rollover'],
   layout: 'profile' | 'standalone',
 ): string[] {
-  const { twoWheelDrive } = rollover;
+  const { drivetrain, twoWheelDrive } = rollover;
   const stars = formatStars(rollover.rating);
   const probability = formatRolloverProbability(rollover.probability);
   const tip = formatText(rollover.dynamicTipResult);
   const heading = layout === 'profile' ? '**Rollover:**' : '### Rollover';
-  if (!twoWheelDrive) {
-    const measurements = `Probability: ${probability} | Tip test: ${tip}`;
+  const measurements = `Probability: ${probability} | Tip test: ${tip}`;
+  if (!twoWheelDrive && !drivetrain) {
     return layout === 'profile'
       ? [`${heading} ${stars} | ${measurements}`]
       : [heading, `Rating: ${stars}`, measurements];
   }
-  return [
-    heading,
-    `4x4: ${stars} | Probability: ${probability} | Tip test: ${tip}`,
-    `4x2: ${formatStars(twoWheelDrive.rating)} | Probability: ${formatRolloverProbability(twoWheelDrive.probability)} | Tip test: ${formatText(twoWheelDrive.dynamicTipResult)}`,
-  ];
+  const primaryLabel = twoWheelDrive ? '4x4' : drivetrain;
+  const lines = [heading, `${primaryLabel}: ${stars} | ${measurements}`];
+  if (twoWheelDrive) {
+    lines.push(
+      `4x2: ${formatStars(twoWheelDrive.rating)} | Probability: ${formatRolloverProbability(twoWheelDrive.probability)} | Tip test: ${formatText(twoWheelDrive.dynamicTipResult)}`,
+    );
+  }
+  return lines;
 }
 
 /** Unknown sections are named in the notice. Only a checked section can say none listed. */

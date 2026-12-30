@@ -13,6 +13,8 @@ type Details = Pick<
   z.infer<typeof safetyRatingSchema>,
   'recommendedFeatures' | 'safetyConcerns' | 'testNotes'
 > & {
+  /** `byYmmt` nests a rated `rollover` child under `rolloverOverall` when pre-2011 rollover is split. */
+  fourWheelDriveRated?: true;
   /** The primary record publishes no tip test for 4x2, even when that is its only score. */
   twoWheelDriveTip?: string;
 };
@@ -48,11 +50,13 @@ const node = z.object({
   position: label,
   notes: optionalText,
   safetyConcerns: optionalText,
+  rating: optionalText,
   tip: optionalText,
   ratings: z.array(z.unknown()).optional(),
 });
 
-/** The position NHTSA gives the 4x2 rollover score. */
+/** The positions NHTSA gives split 4x4 and 4x2 rollover scores under `rolloverOverall`. */
+const FOUR_WHEEL_DRIVE = 'rollover';
 const TWO_WHEEL_DRIVE = 'rollover2';
 
 /** Test groups contain ratings within ratings. Keep parent and child comments in source order. */
@@ -62,20 +66,33 @@ function annotations(raw: unknown): Details {
   const safetyConcerns: NonNullable<Details['safetyConcerns']> = [];
   const testNotes: NonNullable<Details['testNotes']> = [];
   let twoWheelDriveTip: string | undefined;
+  let fourWheelDriveRated = false;
   for (const group of groups.data) {
     const test = group.type;
-    const stack: unknown[] = [{ ...group, position: group.position ?? test }];
-    while (stack.length) {
-      const parsed = node.safeParse(stack.pop());
+    const stack: Array<{ raw: unknown; nested: boolean }> = [
+      { raw: { ...group, position: group.position ?? test }, nested: false },
+    ];
+    for (let item = stack.pop(); item; item = stack.pop()) {
+      const parsed = node.safeParse(item.raw);
       if (!parsed.success) return {};
-      const { position, notes, safetyConcerns: concern, ratings, tip } = parsed.data;
-      if (tip && position === TWO_WHEEL_DRIVE) twoWheelDriveTip = tip;
+      const { position, notes, safetyConcerns: concern, rating, ratings, tip } = parsed.data;
+      if (item.nested && test === 'rollover') {
+        if (tip && position === TWO_WHEEL_DRIVE) twoWheelDriveTip = tip;
+        if (position === FOUR_WHEEL_DRIVE && rating && rating !== 'Not Rated')
+          fourWheelDriveRated = true;
+      }
       if (concern) safetyConcerns.push({ test, position, text: concern });
       if (notes) testNotes.push({ test, position, text: notes });
-      if (ratings) for (let i = ratings.length - 1; i >= 0; i--) stack.push(ratings[i]);
+      if (ratings)
+        for (let i = ratings.length - 1; i >= 0; i--) stack.push({ raw: ratings[i], nested: true });
     }
   }
-  return { safetyConcerns, testNotes, ...(twoWheelDriveTip && { twoWheelDriveTip }) };
+  return {
+    safetyConcerns,
+    testNotes,
+    ...(twoWheelDriveTip && { twoWheelDriveTip }),
+    ...(fourWheelDriveRated && { fourWheelDriveRated }),
+  };
 }
 
 /** Malformed features do not erase crash findings on the same variant, or vice versa. */
@@ -95,12 +112,36 @@ function details(raw: z.infer<typeof variant>['safetyRatings']): Details {
   };
 }
 
-/** Add the 4x2 tip test to the 4x2 score, whether it stands alone or beside a 4x4 score. */
-function withTip(rollover: SafetyRating['rollover'], tip: string): SafetyRating['rollover'] {
-  const { twoWheelDrive } = rollover;
-  if (twoWheelDrive)
-    return { ...rollover, twoWheelDrive: { ...twoWheelDrive, dynamicTipResult: tip } };
-  return rollover.dynamicTipResult ? rollover : { ...rollover, dynamicTipResult: tip };
+/**
+ * Apply supplemental rollover details from `byYmmt`: mark split 4x4-only records from their
+ * nested `rollover` child, and attach the 4x2 tip test only to `twoWheelDrive` or a 4x2 score.
+ */
+function withRolloverDetails(
+  rollover: SafetyRating['rollover'],
+  twoWheelDriveTip: string | undefined,
+  fourWheelDriveRated: boolean | undefined,
+): SafetyRating['rollover'] {
+  if (
+    fourWheelDriveRated &&
+    !rollover.twoWheelDrive &&
+    !rollover.drivetrain &&
+    rollover.rating &&
+    rollover.rating !== 'Not Rated'
+  ) {
+    return { drivetrain: '4x4', ...rollover };
+  }
+  if (twoWheelDriveTip) {
+    if (rollover.twoWheelDrive) {
+      return {
+        ...rollover,
+        twoWheelDrive: { ...rollover.twoWheelDrive, dynamicTipResult: twoWheelDriveTip },
+      };
+    }
+    if (rollover.drivetrain === '4x2' && !rollover.dynamicTipResult) {
+      return { ...rollover, dynamicTipResult: twoWheelDriveTip };
+    }
+  }
+  return rollover;
 }
 
 /**
@@ -143,18 +184,20 @@ export async function supplementRatings(
   }
   const unchecked: string[] = [];
   const enriched = ratings.map(({ lookup: _lookup, ...rating }) => {
-    const { twoWheelDriveTip, ...extra } = index.get(rating.vehicleId) ?? {};
+    const { twoWheelDriveTip, fourWheelDriveRated, ...extra } = index.get(rating.vehicleId) ?? {};
     const missing = [];
     if (!extra.safetyConcerns) {
       missing.push('safety concerns and test notes');
-      if (rating.rollover.twoWheelDrive) missing.push('4x2 tip test');
+      if (rating.rollover.twoWheelDrive || rating.rollover.drivetrain === '4x2')
+        missing.push('4x2 tip test');
     }
     if (!extra.recommendedFeatures) missing.push('recommended features');
     if (missing.length) unchecked.push(`vehicleId ${rating.vehicleId} (${missing.join(', ')})`);
+    const rollover = withRolloverDetails(rating.rollover, twoWheelDriveTip, fourWheelDriveRated);
     return {
       ...rating,
       ...extra,
-      ...(twoWheelDriveTip && { rollover: withTip(rating.rollover, twoWheelDriveTip) }),
+      ...(rollover !== rating.rollover && { rollover }),
     };
   });
   const notice = unchecked.length

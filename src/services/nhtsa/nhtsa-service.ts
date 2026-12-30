@@ -135,11 +135,17 @@ function distinctNames(values: Array<string | undefined>): string[] {
   return [...new Set(values.flatMap((value) => normalizeOptionalString(value) ?? []))];
 }
 
-/** An unreadable list cannot establish that the requested spelling had no matches. */
-function makeRows<T>(data: NhtsaResponse<T> & { count?: number }): T[] {
+const INCOMPLETE_RESPONSE_MESSAGE = 'NHTSA returned an incomplete response. Retry the request.';
+
+/** An unreadable or contradictory envelope cannot establish an empty or not-found result. */
+function makeRows<T extends object>(data: NhtsaResponse<T> & { count?: number }): T[] {
   const rows = data?.results ?? data?.Results;
-  if (!Array.isArray(rows) || (!rows.length && (data.Count || data.count)))
-    throw serviceUnavailable('NHTSA returned an incomplete vehicle list. Retry the request.');
+  if (
+    !Array.isArray(rows) ||
+    (!rows.length && (data.Count || data.count)) ||
+    rows.some((row) => typeof row !== 'object' || row === null || Array.isArray(row))
+  )
+    throw serviceUnavailable(INCOMPLETE_RESPONSE_MESSAGE);
   return rows;
 }
 
@@ -472,7 +478,7 @@ export class NhtsaService {
       `${NHTSA_API}/recalls/campaignNumber?${params}`,
       { signal },
     );
-    return normalizeRecallCampaigns(data.results ?? data.Results ?? []);
+    return normalizeRecallCampaigns(makeRows(data));
   }
 
   /**
@@ -603,8 +609,10 @@ export class NhtsaService {
       `${NHTSA_API}/SafetyRatings/VehicleId/${vehicleId}`,
       { signal },
     );
-    const raw = (data.Results ?? [])[0];
-    return raw?.VehicleId != null ? normalizeSafetyRating(raw) : null;
+    const [raw] = makeRows(data);
+    if (!raw) return null;
+    if (raw.VehicleId == null) throw serviceUnavailable(INCOMPLETE_RESPONSE_MESSAGE);
+    return normalizeSafetyRating(raw);
   }
 
   // ── VIN Decode ───────────────────────────────────────────────────
@@ -620,7 +628,7 @@ export class NhtsaService {
       `${VPIC_API}/vehicles/DecodeVinValues/${encodeURIComponent(vin)}?format=json${yearParam}`,
       { signal },
     );
-    const raw = data.Results[0];
+    const [raw] = makeRows(data);
     if (!raw) return yearRefusal(vin, modelYear, data.Message) ?? null;
     return normalizeDecodedVin(raw, vin);
   }
@@ -646,7 +654,7 @@ export class NhtsaService {
         signal,
       },
     );
-    return data.Results.map((result, index) => {
+    return makeRows(data).map((result, index) => {
       const entry = entries[index];
       if (entry) {
         const refusal = yearRefusal(entry.vin, entry.modelYear, result.ErrorCode);
@@ -703,7 +711,7 @@ export class NhtsaService {
       `${VPIC_API}/vehicles/GetAllMakes?format=json`,
       { signal },
     );
-    return data.Results.map((r) => ({ makeId: r.Make_ID, makeName: r.Make_Name }));
+    return makeRows(data).map((r) => ({ makeId: r.Make_ID, makeName: r.Make_Name }));
   }
 
   /** Get models for a make, optionally filtered by year. */
@@ -755,7 +763,7 @@ export class NhtsaService {
         `${VPIC_API}/vehicles/GetManufacturerDetails/${encodeURIComponent(nameOrId)}?format=json&page=${page}`,
         { signal },
       );
-      const results = data.Results;
+      const results = makeRows(data);
       manufacturers.push(...results.map(normalizeVpicManufacturer));
       if (results.length < VPIC_MANUFACTURER_PAGE_SIZE) break;
     }
@@ -958,6 +966,7 @@ function normalizeSafetyRating(r: RawSafetyRating): SafetyRating {
   const pole = normalizeOptionalString(r.SidePoleCrashRating);
   const primary = rolloverScore(r.RolloverRating, r.RolloverPossibility);
   const secondary = rolloverScore(r.RolloverRating2, r.RolloverPossibility2);
+  const rolloverDrivetrain = secondary ? (primary ? '4x4' : '4x2') : undefined;
   const unrated =
     normalizeOptionalString(r.RolloverRating) ?? normalizeOptionalString(r.RolloverRating2);
   const dynamicTipResult = normalizeOptionalString(r.dynamicTipResult);
@@ -996,6 +1005,7 @@ function normalizeSafetyRating(r: RawSafetyRating): SafetyRating {
       pole,
     }),
     rollover: {
+      ...(rolloverDrivetrain && { drivetrain: rolloverDrivetrain }),
       ...(primary ?? secondary ?? omitUndefined({ rating: unrated })),
       ...(primary && secondary && { twoWheelDrive: secondary }),
       ...(dynamicTipResult && { dynamicTipResult }),

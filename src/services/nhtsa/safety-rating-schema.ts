@@ -3,6 +3,7 @@
  * @module services/nhtsa/safety-rating-schema
  */
 import { z } from '@cyanheads/mcp-ts-core';
+import { ROLLOVER_DRIVETRAINS } from './types.js';
 
 const annotation = z
   .object({
@@ -52,11 +53,17 @@ export const safetyRatingSchema = z
       .describe('Side crash test ratings'),
     rollover: z
       .object({
+        drivetrain: z
+          .enum(ROLLOVER_DRIVETRAINS)
+          .optional()
+          .describe(
+            'Drivetrain for rating, probability, and dynamicTipResult when NCAP splits rollover scores by drivetrain; omitted when unsplit, unrated, or unchecked.',
+          ),
         rating: z
           .string()
           .optional()
           .describe(
-            'Rollover resistance rating. With twoWheelDrive present this is the 4x4 result.',
+            'Rollover resistance rating. Applies to drivetrain when set; with twoWheelDrive present this is the 4x4 result.',
           ),
         probability,
         twoWheelDrive: z
@@ -74,7 +81,7 @@ export const safetyRatingSchema = z
           .string()
           .optional()
           .describe(
-            'Dynamic tip test result, omitted when unpublished or unchecked. With twoWheelDrive present this is the 4x4 result.',
+            'Dynamic tip test result, omitted when unpublished or unchecked. Applies to drivetrain when set; with twoWheelDrive present this is the 4x4 result.',
           ),
       })
       .describe('Rollover risk assessment'),

@@ -855,17 +855,28 @@ describe('getSafetyRating', () => {
     ['5', 0.099, 'Not Rated', 0, { rating: '5', probability: 0.099 }],
     ['Not Rated', 0.15, 'Not Rated', 0.11, { rating: 'Not Rated' }],
     [undefined, 0.15, undefined, 0.11, {}],
-    ['Not Rated', 0, '4', 0.107, { rating: '4', probability: 0.107 }],
-    [undefined, 0.2, '4', 0, { rating: '4' }],
+    ['Not Rated', 0, '4', 0.107, { drivetrain: '4x2', rating: '4', probability: 0.107 }],
+    [undefined, 0.2, '4', 0, { drivetrain: '4x2', rating: '4' }],
     ['5', 0, 'Not Rated', 0.13, { rating: '5' }],
     [
       '5',
       0.092,
       '4',
       0.105,
-      { rating: '5', probability: 0.092, twoWheelDrive: { rating: '4', probability: 0.105 } },
+      {
+        drivetrain: '4x4',
+        rating: '5',
+        probability: 0.092,
+        twoWheelDrive: { rating: '4', probability: 0.105 },
+      },
     ],
-    ['5', 0.092, '4', 0, { rating: '5', probability: 0.092, twoWheelDrive: { rating: '4' } }],
+    [
+      '5',
+      0.092,
+      '4',
+      0,
+      { drivetrain: '4x4', rating: '5', probability: 0.092, twoWheelDrive: { rating: '4' } },
+    ],
   ])(
     'pairs rollover scores %s / %s and %s / %s with their own measurements',
     async (RolloverRating, RolloverPossibility, RolloverRating2, RolloverPossibility2, expected) => {
@@ -887,6 +898,176 @@ describe('getSafetyRating', () => {
       expect(rating?.rollover).toStrictEqual({ ...expected, dynamicTipResult: 'No Tip' });
     },
   );
+
+  it.each([
+    [
+      '2006 Chrysler 300 (4x2-only)',
+      {
+        VehicleId: 1705,
+        Make: 'CHRYSLER',
+        Model: '300',
+        ModelYear: 2006,
+        VehicleDescription: '2006 Chrysler 300 4-DR',
+        RolloverRating: 'Not Rated',
+        RolloverRating2: '4',
+        RolloverPossibility: 0.0,
+        RolloverPossibility2: 0.109,
+        dynamicTipResult: ' ',
+      },
+      { drivetrain: '4x2', rating: '4', probability: 0.109 },
+    ],
+    [
+      '2006 Dodge Charger (4x2-only)',
+      {
+        VehicleId: 1678,
+        Make: 'DODGE',
+        Model: 'CHARGER',
+        ModelYear: 2006,
+        RolloverRating: 'Not Rated',
+        RolloverRating2: '4',
+        RolloverPossibility: 0.0,
+        RolloverPossibility2: 0.109,
+        dynamicTipResult: ' ',
+      },
+      { drivetrain: '4x2', rating: '4', probability: 0.109 },
+    ],
+    [
+      '2004 Toyota Sienna (4x2-only)',
+      {
+        VehicleId: 1299,
+        Make: 'TOYOTA',
+        Model: 'SIENNA',
+        ModelYear: 2004,
+        RolloverRating: 'Not Rated',
+        RolloverRating2: '4',
+        RolloverPossibility: 0.0,
+        RolloverPossibility2: 0.159,
+        dynamicTipResult: ' ',
+      },
+      { drivetrain: '4x2', rating: '4', probability: 0.159 },
+    ],
+    [
+      '2006 Toyota Sienna (4x2-only)',
+      {
+        VehicleId: 1797,
+        Make: 'TOYOTA',
+        Model: 'SIENNA',
+        ModelYear: 2006,
+        RolloverRating: 'Not Rated',
+        RolloverRating2: '4',
+        RolloverPossibility: 0.0,
+        RolloverPossibility2: 0.159,
+        dynamicTipResult: ' ',
+      },
+      { drivetrain: '4x2', rating: '4', probability: 0.159 },
+    ],
+    [
+      '2007 Toyota Camry (4x2-only)',
+      {
+        VehicleId: 2004,
+        Make: 'TOYOTA',
+        Model: 'CAMRY',
+        ModelYear: 2007,
+        RolloverRating: 'Not Rated',
+        RolloverRating2: '4',
+        RolloverPossibility: 0.0,
+        RolloverPossibility2: 0.107,
+        dynamicTipResult: ' ',
+      },
+      { drivetrain: '4x2', rating: '4', probability: 0.107 },
+    ],
+    [
+      '2010 Honda Accord (4x2-only)',
+      {
+        VehicleId: 5831,
+        Make: 'HONDA',
+        Model: 'ACCORD',
+        ModelYear: 2010,
+        RolloverRating: 'Not Rated',
+        RolloverRating2: '5',
+        RolloverPossibility: 0.0,
+        RolloverPossibility2: 0.095,
+        dynamicTipResult: ' ',
+      },
+      { drivetrain: '4x2', rating: '5', probability: 0.095 },
+    ],
+    [
+      '2007 Lincoln MKZ (dual-rated)',
+      {
+        VehicleId: 2191,
+        Make: 'LINCOLN',
+        Model: 'MKZ',
+        ModelYear: 2007,
+        RolloverRating: '5',
+        RolloverRating2: '4',
+        RolloverPossibility: 0.092,
+        RolloverPossibility2: 0.105,
+        dynamicTipResult: 'No Tip',
+      },
+      {
+        drivetrain: '4x4',
+        rating: '5',
+        probability: 0.092,
+        twoWheelDrive: { rating: '4', probability: 0.105 },
+        dynamicTipResult: 'No Tip',
+      },
+    ],
+    [
+      '2004 Ford Explorer (dual-rated)',
+      {
+        VehicleId: 1108,
+        Make: 'FORD',
+        Model: 'EXPLORER',
+        ModelYear: 2004,
+        RolloverRating: '3',
+        RolloverRating2: '3',
+        RolloverPossibility: 0.228,
+        RolloverPossibility2: 0.283,
+        dynamicTipResult: 'No Tip',
+      },
+      {
+        drivetrain: '4x4',
+        rating: '3',
+        probability: 0.228,
+        twoWheelDrive: { rating: '3', probability: 0.283 },
+        dynamicTipResult: 'No Tip',
+      },
+    ],
+    [
+      '2006 Jeep Wrangler (primary-only; 4x4 comes from byYmmt)',
+      {
+        VehicleId: 1744,
+        Make: 'JEEP',
+        Model: 'WRANGLER',
+        ModelYear: 2006,
+        RolloverRating: '4',
+        RolloverRating2: 'Not Rated',
+        RolloverPossibility: 0.198,
+        RolloverPossibility2: 0.0,
+        dynamicTipResult: 'No Tip',
+      },
+      { rating: '4', probability: 0.198, dynamicTipResult: 'No Tip' },
+    ],
+    [
+      '2020 Toyota Camry (unsplit 2011+)',
+      {
+        VehicleId: 14720,
+        Make: 'TOYOTA',
+        Model: 'CAMRY',
+        ModelYear: 2020,
+        RolloverRating: '5',
+        RolloverRating2: 'Not Rated',
+        RolloverPossibility: 0.099,
+        RolloverPossibility2: 0.0,
+        dynamicTipResult: 'No Tip',
+      },
+      { rating: '5', probability: 0.099, dynamicTipResult: 'No Tip' },
+    ],
+  ])('normalizes rollover drivetrain for %s', async (_label, raw, expected) => {
+    mockFetch.mockResolvedValue(jsonResponse({ Count: 1, Message: 'OK', Results: [raw] }));
+    const rating = await getNhtsaService().getSafetyRating(raw.VehicleId);
+    expect(rating?.rollover).toStrictEqual(expected);
+  });
 
   it('normalizes full safety rating', async () => {
     mockFetch.mockResolvedValue(
@@ -2805,5 +2986,501 @@ describe('getRecallCampaigns (direct endpoint)', () => {
       ['20V682004', undefined],
     ]);
     for (const campaign of campaigns.slice(1)) expect(campaign).not.toHaveProperty('notes');
+  });
+});
+
+describe('JSON response envelope validation (#112)', () => {
+  const fullManufacturerPage = (offset: number) =>
+    jsonResponse({
+      Count: 100,
+      Message: 'Response returned successfully',
+      SearchCriteria: null,
+      Results: Array.from({ length: 100 }, (_, i) => ({
+        Mfr_ID: offset + i,
+        Mfr_Name: `MFR ${offset + i}`,
+        Country: 'UNITED STATES (USA)',
+        VehicleTypes: [],
+      })),
+    });
+
+  describe('well-formed empty responses', () => {
+    it('returns empty campaigns for a nonexistent campaign envelope', async () => {
+      mockFetch.mockResolvedValue(
+        jsonResponse({ Count: 0, Message: 'Results returned successfully', results: [] }),
+      );
+
+      await expect(getNhtsaService().getRecallCampaigns('99V999000')).resolves.toStrictEqual([]);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('returns null for a nonexistent NCAP safety rating envelope', async () => {
+      mockFetch.mockResolvedValue(
+        jsonResponse({ Count: 0, Message: 'Results returned successfully', Results: [] }),
+      );
+
+      await expect(getNhtsaService().getSafetyRating(99999999)).resolves.toBeNull();
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('returns empty makes for a well-formed empty VPIC makes envelope', async () => {
+      mockFetch.mockResolvedValue(
+        jsonResponse({
+          Count: 0,
+          Message: 'Response returned successfully',
+          SearchCriteria: null,
+          Results: [],
+        }),
+      );
+
+      await expect(getNhtsaService().getAllMakes()).resolves.toStrictEqual([]);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('returns empty manufacturers for a nonexistent VPIC manufacturer envelope', async () => {
+      mockFetch.mockResolvedValue(
+        jsonResponse({
+          Count: 0,
+          Message: 'Response returned successfully',
+          SearchCriteria: null,
+          Results: [],
+        }),
+      );
+
+      await expect(getNhtsaService().getManufacturer('zzzznonexistent999')).resolves.toStrictEqual(
+        [],
+      );
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('stops cleanly when manufacturer page 2 returns a well-formed empty envelope', async () => {
+      mockFetch.mockResolvedValueOnce(fullManufacturerPage(0)).mockResolvedValueOnce(
+        jsonResponse({
+          Count: 0,
+          Message: 'Response returned successfully',
+          SearchCriteria: null,
+          Results: [],
+        }),
+      );
+
+      const mfrs = await getNhtsaService().getManufacturer('exact100');
+
+      expect(mfrs).toHaveLength(100);
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+    });
+
+    it('preserves VPIC pre-1981 decode refusal when Count is 0 and Results is empty', async () => {
+      const refusalMessage = 'ERROR: Invalid Year Submitted – Pre-1981 Year Decode Attempt';
+      mockFetch.mockResolvedValue(
+        jsonResponse({
+          Count: 0,
+          Message: refusalMessage,
+          SearchCriteria: null,
+          Results: [],
+        }),
+      );
+
+      await expect(getNhtsaService().decodeVin('1HGCM82633A004352', 1975)).resolves.toStrictEqual({
+        vin: '1HGCM82633A004352',
+        modelYear: '1975',
+        errorText: refusalMessage,
+      });
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('returns empty array for a well-formed empty batch VIN decode envelope', async () => {
+      mockFetch.mockResolvedValue(
+        jsonResponse({
+          Count: 0,
+          Message: 'Results returned successfully.',
+          SearchCriteria: '',
+          Results: [],
+        }),
+      );
+
+      await expect(
+        getNhtsaService().decodeVinBatch([{ vin: '1HGCM82633A004352' }]),
+      ).resolves.toStrictEqual([]);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('malformed and incomplete responses', () => {
+    const INCOMPLETE_MESSAGE = 'NHTSA returned an incomplete response. Retry the request.';
+
+    async function expectIncompleteResponse(call: Promise<unknown>, expectedFetches = 1) {
+      const error = await call.catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(McpError);
+      expect(error).toMatchObject({
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        message: INCOMPLETE_MESSAGE,
+      });
+      expect(mockFetch).toHaveBeenCalledTimes(expectedFetches);
+    }
+
+    it.each([
+      ['getRecallCampaigns', () => getNhtsaService().getRecallCampaigns('20V682000'), {}],
+      [
+        'getRecallCampaigns',
+        () => getNhtsaService().getRecallCampaigns('20V682000'),
+        { Count: 1, Message: 'Results returned successfully', results: null },
+      ],
+      [
+        'getRecallCampaigns',
+        () => getNhtsaService().getRecallCampaigns('20V682000'),
+        { Count: 5, Message: 'Results returned successfully', results: [] },
+      ],
+      [
+        'getRecallCampaigns',
+        () => getNhtsaService().getRecallCampaigns('20V682000'),
+        { count: 5, message: 'Results returned successfully', results: [] },
+      ],
+      [
+        'getRecallCampaigns',
+        () => getNhtsaService().getRecallCampaigns('20V682000'),
+        { Count: 1, Message: 'Results returned successfully', results: [null] },
+      ],
+      [
+        'getRecallCampaigns',
+        () => getNhtsaService().getRecallCampaigns('20V682000'),
+        { Count: 1, Message: 'Results returned successfully', results: [42] },
+      ],
+      [
+        'getRecallCampaigns',
+        () => getNhtsaService().getRecallCampaigns('20V682000'),
+        { Count: 1, Message: 'Results returned successfully', results: [[]] },
+      ],
+      ['getSafetyRating', () => getNhtsaService().getSafetyRating(2191), {}],
+      [
+        'getSafetyRating',
+        () => getNhtsaService().getSafetyRating(2191),
+        { Count: 1, Message: 'Results returned successfully', Results: null },
+      ],
+      [
+        'getSafetyRating',
+        () => getNhtsaService().getSafetyRating(2191),
+        { Count: 1, Message: 'Results returned successfully', Results: [] },
+      ],
+      [
+        'getSafetyRating',
+        () => getNhtsaService().getSafetyRating(2191),
+        { Count: 1, Message: 'Results returned successfully', Results: [42] },
+      ],
+      [
+        'getSafetyRating',
+        () => getNhtsaService().getSafetyRating(2191),
+        { Count: 1, Message: 'Results returned successfully', Results: [[]] },
+      ],
+      ['getAllMakes', () => getNhtsaService().getAllMakes(), {}],
+      [
+        'getAllMakes',
+        () => getNhtsaService().getAllMakes(),
+        {
+          Count: 1,
+          Message: 'Response returned successfully',
+          SearchCriteria: null,
+          Results: null,
+        },
+      ],
+      [
+        'getAllMakes',
+        () => getNhtsaService().getAllMakes(),
+        { Count: 5, Message: 'Response returned successfully', SearchCriteria: null, Results: [] },
+      ],
+      [
+        'getAllMakes',
+        () => getNhtsaService().getAllMakes(),
+        {
+          Count: 1,
+          Message: 'Response returned successfully',
+          SearchCriteria: null,
+          Results: [null],
+        },
+      ],
+      [
+        'getAllMakes',
+        () => getNhtsaService().getAllMakes(),
+        {
+          Count: 1,
+          Message: 'Response returned successfully',
+          SearchCriteria: null,
+          Results: [42],
+        },
+      ],
+      [
+        'getAllMakes',
+        () => getNhtsaService().getAllMakes(),
+        {
+          Count: 1,
+          Message: 'Response returned successfully',
+          SearchCriteria: null,
+          Results: [[]],
+        },
+      ],
+      [
+        'getAllMakes',
+        () => getNhtsaService().getAllMakes(),
+        {
+          Count: 2,
+          Message: 'Response returned successfully',
+          SearchCriteria: null,
+          Results: [{ Make_ID: 474, Make_Name: 'HONDA' }, null],
+        },
+      ],
+      ['getManufacturer (page 1)', () => getNhtsaService().getManufacturer('honda'), {}],
+      [
+        'getManufacturer (page 1)',
+        () => getNhtsaService().getManufacturer('honda'),
+        {
+          Count: 1,
+          Message: 'Response returned successfully',
+          SearchCriteria: null,
+          Results: null,
+        },
+      ],
+      [
+        'getManufacturer (page 1)',
+        () => getNhtsaService().getManufacturer('honda'),
+        { Count: 5, Message: 'Response returned successfully', SearchCriteria: null, Results: [] },
+      ],
+      [
+        'getManufacturer (page 1)',
+        () => getNhtsaService().getManufacturer('honda'),
+        {
+          Count: 1,
+          Message: 'Response returned successfully',
+          SearchCriteria: null,
+          Results: [null],
+        },
+      ],
+      [
+        'getManufacturer (page 1)',
+        () => getNhtsaService().getManufacturer('honda'),
+        {
+          Count: 1,
+          Message: 'Response returned successfully',
+          SearchCriteria: null,
+          Results: [42],
+        },
+      ],
+      [
+        'getManufacturer (page 1)',
+        () => getNhtsaService().getManufacturer('honda'),
+        {
+          Count: 1,
+          Message: 'Response returned successfully',
+          SearchCriteria: null,
+          Results: [[]],
+        },
+      ],
+      ['decodeVin', () => getNhtsaService().decodeVin('1HGCM82633A004352'), {}],
+      [
+        'decodeVin',
+        () => getNhtsaService().decodeVin('1HGCM82633A004352'),
+        {
+          Count: 1,
+          Message: 'Results returned successfully.',
+          SearchCriteria: 'VIN:1HGCM82633A004352',
+          Results: null,
+        },
+      ],
+      [
+        'decodeVin',
+        () => getNhtsaService().decodeVin('1HGCM82633A004352'),
+        {
+          Count: 1,
+          Message: 'Results returned successfully.',
+          SearchCriteria: 'VIN:1HGCM82633A004352',
+          Results: [],
+        },
+      ],
+      [
+        'decodeVin',
+        () => getNhtsaService().decodeVin('1HGCM82633A004352'),
+        {
+          Count: 1,
+          Message: 'Results returned successfully.',
+          SearchCriteria: 'VIN:1HGCM82633A004352',
+          Results: [null],
+        },
+      ],
+      [
+        'decodeVin',
+        () => getNhtsaService().decodeVin('1HGCM82633A004352'),
+        {
+          Count: 1,
+          Message: 'Results returned successfully.',
+          SearchCriteria: 'VIN:1HGCM82633A004352',
+          Results: [42],
+        },
+      ],
+      [
+        'decodeVin',
+        () => getNhtsaService().decodeVin('1HGCM82633A004352'),
+        {
+          Count: 1,
+          Message: 'Results returned successfully.',
+          SearchCriteria: 'VIN:1HGCM82633A004352',
+          Results: [[]],
+        },
+      ],
+      [
+        'decodeVinBatch',
+        () =>
+          getNhtsaService().decodeVinBatch([
+            { vin: '1HGCM82633A004352' },
+            { vin: '2T3P1RFV5MW145243' },
+          ]),
+        {},
+      ],
+      [
+        'decodeVinBatch',
+        () =>
+          getNhtsaService().decodeVinBatch([
+            { vin: '1HGCM82633A004352' },
+            { vin: '2T3P1RFV5MW145243' },
+          ]),
+        { Count: 2, Message: 'Results returned successfully.', SearchCriteria: '', Results: null },
+      ],
+      [
+        'decodeVinBatch',
+        () =>
+          getNhtsaService().decodeVinBatch([
+            { vin: '1HGCM82633A004352' },
+            { vin: '2T3P1RFV5MW145243' },
+          ]),
+        { Count: 2, Message: 'Results returned successfully.', SearchCriteria: '', Results: [] },
+      ],
+      [
+        'decodeVinBatch',
+        () => getNhtsaService().decodeVinBatch([{ vin: '1HGCM82633A004352' }]),
+        {
+          Count: 1,
+          Message: 'Results returned successfully.',
+          SearchCriteria: '',
+          Results: [null],
+        },
+      ],
+      [
+        'decodeVinBatch',
+        () => getNhtsaService().decodeVinBatch([{ vin: '1HGCM82633A004352' }]),
+        {
+          Count: 1,
+          Message: 'Results returned successfully.',
+          SearchCriteria: '',
+          Results: [42],
+        },
+      ],
+      [
+        'decodeVinBatch',
+        () => getNhtsaService().decodeVinBatch([{ vin: '1HGCM82633A004352' }]),
+        {
+          Count: 1,
+          Message: 'Results returned successfully.',
+          SearchCriteria: '',
+          Results: [[]],
+        },
+      ],
+      [
+        'getRecallsByVehicle',
+        () => getNhtsaService().getRecallsByVehicle('Toyota', 'Camry', 2020),
+        {},
+      ],
+      [
+        'getRecallsByVehicle',
+        () => getNhtsaService().getRecallsByVehicle('Toyota', 'Camry', 2020),
+        { Count: 5, Message: 'Results returned successfully', results: [] },
+      ],
+      [
+        'getRecallsByVehicle',
+        () => getNhtsaService().getRecallsByVehicle('Toyota', 'Camry', 2020),
+        { Count: 1, Message: 'Results returned successfully', results: [null] },
+      ],
+      [
+        'getRecallsByVehicle',
+        () => getNhtsaService().getRecallsByVehicle('Toyota', 'Camry', 2020),
+        { Count: 1, Message: 'Results returned successfully', results: [42] },
+      ],
+      [
+        'getRecallsByVehicle',
+        () => getNhtsaService().getRecallsByVehicle('Toyota', 'Camry', 2020),
+        { Count: 1, Message: 'Results returned successfully', results: [[]] },
+      ],
+    ] as const)(
+      '%s rejects incomplete envelope %j as ServiceUnavailable',
+      async (_name, invoke, body) => {
+        mockFetch.mockResolvedValue(jsonResponse(body));
+
+        await expectIncompleteResponse(invoke());
+      },
+    );
+
+    it.each([
+      ['missing VehicleId', { Count: 1, Message: 'Results returned successfully', Results: [{}] }],
+      [
+        'null VehicleId',
+        { Count: 1, Message: 'Results returned successfully', Results: [{ VehicleId: null }] },
+      ],
+      ['null row', { Count: 1, Message: 'Results returned successfully', Results: [null] }],
+    ] as const)(
+      'getSafetyRating rejects a non-empty row with %s as ServiceUnavailable',
+      async (_label, body) => {
+        mockFetch.mockResolvedValue(jsonResponse(body));
+
+        await expectIncompleteResponse(getNhtsaService().getSafetyRating(2191));
+      },
+    );
+
+    it.each([
+      ['empty object', {}],
+      [
+        'non-zero Count with empty Results',
+        { Count: 5, Message: 'Response returned successfully', SearchCriteria: null, Results: [] },
+      ],
+      [
+        'non-array Results',
+        {
+          Count: 100,
+          Message: 'Response returned successfully',
+          SearchCriteria: null,
+          Results: null,
+        },
+      ],
+      [
+        'null row element',
+        {
+          Count: 1,
+          Message: 'Response returned successfully',
+          SearchCriteria: null,
+          Results: [null],
+        },
+      ],
+      [
+        'primitive row element',
+        {
+          Count: 1,
+          Message: 'Response returned successfully',
+          SearchCriteria: null,
+          Results: [42],
+        },
+      ],
+      [
+        'array row element',
+        {
+          Count: 1,
+          Message: 'Response returned successfully',
+          SearchCriteria: null,
+          Results: [[]],
+        },
+      ],
+    ] as const)(
+      'getManufacturer fails on incomplete page 2 (%s) instead of truncating at page 1',
+      async (_label, page2Body) => {
+        mockFetch
+          .mockResolvedValueOnce(fullManufacturerPage(0))
+          .mockResolvedValueOnce(jsonResponse(page2Body));
+
+        await expectIncompleteResponse(getNhtsaService().getManufacturer('honda'), 2);
+      },
+    );
   });
 });

@@ -293,6 +293,11 @@ export interface RatingLookup {
   modelYear: number;
 }
 
+/** The drivetrains NHTSA separates pre-2011 rollover scores into. */
+export const ROLLOVER_DRIVETRAINS = ['4x2', '4x4'] as const;
+
+export type RolloverDrivetrain = (typeof ROLLOVER_DRIVETRAINS)[number];
+
 export interface SafetyRating {
   adasFeatures: {
     electronicStabilityControl?: string;
@@ -311,6 +316,7 @@ export interface SafetyRating {
   overallRating?: string;
   recallsCount?: number;
   rollover: {
+    drivetrain?: RolloverDrivetrain;
     rating?: string;
     probability?: number;
     twoWheelDrive?: { rating: string; probability?: number; dynamicTipResult?: string };
